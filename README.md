@@ -8,7 +8,7 @@ Models can run **on your own PC** (free, offline, no graphics card needed, fine 
 
 ## Install
 
-Download `Maqi-1-Setup-<version>.exe` from the [Releases page](https://github.com/Iqam101/Maqi-1/releases) and run it. It installs the app with Start Menu and desktop shortcuts and an uninstaller. A `Maqi-1-Portable-<version>.exe` that needs no installation is also attached to each release.
+Download `Maqi-1-Setup-<version>.exe` from the [Releases page](https://github.com/Iqam101/Maqi-1/releases) and run it. It installs the app with Start Menu and desktop shortcuts and an uninstaller.
 
 Windows may show a "Windows protected your PC" notice because the installer is not code-signed. Choose **More info > Run anyway**.
 
