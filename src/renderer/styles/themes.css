@@ -1,0 +1,104 @@
+/* Colour themes. Each theme has a dark and a light palette; everything else in
+   the app only ever uses these variables. */
+
+:root {
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, "Courier New", monospace;
+  --font-brand: var(--font-ui);
+  --fs: 14px;
+  --radius: 10px;
+  --radius-sm: 7px;
+  --danger: #f2616d;
+  --warn: #e8b84a;
+}
+
+/* ---- Matrix (default) ------------------------------------------------------ */
+[data-theme="matrix"] { --font-brand: var(--font-mono); }
+[data-theme="matrix"][data-mode="dark"] {
+  --bg: #0a0f0c; --bg-2: #0d1410; --surface: #121b16; --surface-2: #19251e;
+  --border: #1e2d25; --border-strong: #2d4537;
+  --text: #dbe8df; --text-dim: #93a99b; --text-faint: #5f7568;
+  --accent: #2fd67a; --accent-strong: #5cf0a0; --accent-fg: #04140b; --accent-soft: rgba(47, 214, 122, .12);
+  --code-bg: #0b130f; --shadow: 0 14px 40px rgba(0, 0, 0, .55);
+  --tok-key: #5cf0a0; --tok-str: #e6c874; --tok-num: #7fd4e8; --tok-com: #5f7568;
+}
+[data-theme="matrix"][data-mode="light"] {
+  --bg: #f3f7f4; --bg-2: #e8efea; --surface: #ffffff; --surface-2: #edf3ef;
+  --border: #d3dfd7; --border-strong: #b4c6ba;
+  --text: #13211a; --text-dim: #4f6458; --text-faint: #86988c;
+  --accent: #0b8a4a; --accent-strong: #076e3a; --accent-fg: #ffffff; --accent-soft: rgba(11, 138, 74, .1);
+  --code-bg: #eef3ef; --shadow: 0 14px 40px rgba(20, 40, 28, .16);
+  --tok-key: #07703b; --tok-str: #8a5a00; --tok-num: #0b6a86; --tok-com: #86988c;
+}
+
+/* ---- Ocean ----------------------------------------------------------------- */
+[data-theme="ocean"][data-mode="dark"] {
+  --bg: #0a0f16; --bg-2: #0d131c; --surface: #131b26; --surface-2: #1a2432;
+  --border: #1f2b3a; --border-strong: #31435a;
+  --text: #dce5ef; --text-dim: #94a4b7; --text-faint: #607186;
+  --accent: #4ea8ff; --accent-strong: #7dc0ff; --accent-fg: #04121f; --accent-soft: rgba(78, 168, 255, .13);
+  --code-bg: #0b1119; --shadow: 0 14px 40px rgba(0, 0, 0, .55);
+  --tok-key: #7dc0ff; --tok-str: #f0c987; --tok-num: #8ee0c4; --tok-com: #607186;
+}
+[data-theme="ocean"][data-mode="light"] {
+  --bg: #f3f6fa; --bg-2: #e8edf4; --surface: #ffffff; --surface-2: #eef2f8;
+  --border: #d5dde8; --border-strong: #b5c2d3;
+  --text: #121c28; --text-dim: #4d5d70; --text-faint: #8593a4;
+  --accent: #1667c9; --accent-strong: #0f52a3; --accent-fg: #ffffff; --accent-soft: rgba(22, 103, 201, .1);
+  --code-bg: #eef2f7; --shadow: 0 14px 40px rgba(20, 30, 50, .16);
+  --tok-key: #0f52a3; --tok-str: #8a5a00; --tok-num: #0a7a5c; --tok-com: #8593a4;
+}
+
+/* ---- Amethyst -------------------------------------------------------------- */
+[data-theme="amethyst"][data-mode="dark"] {
+  --bg: #0f0c16; --bg-2: #130f1c; --surface: #1a1526; --surface-2: #221c32;
+  --border: #2a223b; --border-strong: #40345a;
+  --text: #e5e0f0; --text-dim: #a59dba; --text-faint: #6f6787;
+  --accent: #a98bff; --accent-strong: #c4aeff; --accent-fg: #130a26; --accent-soft: rgba(169, 139, 255, .14);
+  --code-bg: #100c18; --shadow: 0 14px 40px rgba(0, 0, 0, .55);
+  --tok-key: #c4aeff; --tok-str: #f0c987; --tok-num: #8ed4f0; --tok-com: #6f6787;
+}
+[data-theme="amethyst"][data-mode="light"] {
+  --bg: #f6f4fb; --bg-2: #ece8f6; --surface: #ffffff; --surface-2: #f1eef9;
+  --border: #dcd6ea; --border-strong: #bfb5d6;
+  --text: #1a1526; --text-dim: #5a5170; --text-faint: #9088a4;
+  --accent: #6a45d6; --accent-strong: #5433b3; --accent-fg: #ffffff; --accent-soft: rgba(106, 69, 214, .1);
+  --code-bg: #f0edf8; --shadow: 0 14px 40px rgba(30, 20, 50, .16);
+  --tok-key: #5433b3; --tok-str: #8a5a00; --tok-num: #0b6a86; --tok-com: #9088a4;
+}
+
+/* ---- Ember ----------------------------------------------------------------- */
+[data-theme="ember"][data-mode="dark"] {
+  --bg: #120e0b; --bg-2: #17120e; --surface: #1e1813; --surface-2: #28201a;
+  --border: #31271e; --border-strong: #4a3b2d;
+  --text: #eee4d9; --text-dim: #b3a595; --text-faint: #7b6e60;
+  --accent: #ff9a4a; --accent-strong: #ffb679; --accent-fg: #1f0f02; --accent-soft: rgba(255, 154, 74, .13);
+  --code-bg: #130f0c; --shadow: 0 14px 40px rgba(0, 0, 0, .55);
+  --tok-key: #ffb679; --tok-str: #c9e08a; --tok-num: #8ed4f0; --tok-com: #7b6e60;
+}
+[data-theme="ember"][data-mode="light"] {
+  --bg: #faf6f1; --bg-2: #f2ebe2; --surface: #ffffff; --surface-2: #f6f0e8;
+  --border: #e5dacd; --border-strong: #cdbda9;
+  --text: #241a10; --text-dim: #665748; --text-faint: #9b8c7c;
+  --accent: #c25a0e; --accent-strong: #9f4707; --accent-fg: #ffffff; --accent-soft: rgba(194, 90, 14, .1);
+  --code-bg: #f5efe7; --shadow: 0 14px 40px rgba(50, 30, 10, .16);
+  --tok-key: #9f4707; --tok-str: #4d6b00; --tok-num: #0b6a86; --tok-com: #9b8c7c;
+}
+
+/* ---- Slate (neutral) ------------------------------------------------------- */
+[data-theme="slate"][data-mode="dark"] {
+  --bg: #141414; --bg-2: #181818; --surface: #1f1f1f; --surface-2: #292929;
+  --border: #2e2e2e; --border-strong: #454545;
+  --text: #e8e8e8; --text-dim: #a6a6a6; --text-faint: #707070;
+  --accent: #ededed; --accent-strong: #ffffff; --accent-fg: #141414; --accent-soft: rgba(255, 255, 255, .09);
+  --code-bg: #171717; --shadow: 0 14px 40px rgba(0, 0, 0, .55);
+  --tok-key: #9ecbff; --tok-str: #e6c874; --tok-num: #8ee0c4; --tok-com: #707070;
+}
+[data-theme="slate"][data-mode="light"] {
+  --bg: #f7f7f7; --bg-2: #eeeeee; --surface: #ffffff; --surface-2: #f2f2f2;
+  --border: #dedede; --border-strong: #c2c2c2;
+  --text: #1a1a1a; --text-dim: #595959; --text-faint: #8f8f8f;
+  --accent: #1f1f1f; --accent-strong: #000000; --accent-fg: #ffffff; --accent-soft: rgba(0, 0, 0, .07);
+  --code-bg: #f1f1f1; --shadow: 0 14px 40px rgba(0, 0, 0, .14);
+  --tok-key: #1650a8; --tok-str: #8a5a00; --tok-num: #0a7a5c; --tok-com: #8f8f8f;
+}

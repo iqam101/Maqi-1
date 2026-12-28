@@ -1,0 +1,74 @@
+{
+  "name": "maqi-1",
+  "productName": "Maqi 1",
+  "version": "1.0.0",
+  "description": "Maqi 1 - a desktop AI coding assistant that runs models locally or online and works on your project folders.",
+  "author": "Iqam101",
+  "license": "MIT",
+  "homepage": "https://github.com/Iqam101/Maqi-1",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Iqam101/Maqi-1.git"
+  },
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "icon": "electron scripts/make-icon.js",
+    "check": "node scripts/check.js",
+    "test": "node scripts/check.js && node scripts/test-backend.js",
+    "verify-catalog": "node scripts/verify-catalog.js",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --win"
+  },
+  "build": {
+    "appId": "com.iqam101.maqi1",
+    "productName": "Maqi 1",
+    "copyright": "Copyright (c) 2026 Iqam101",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Maqi 1",
+      "artifactName": "Maqi-1-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Maqi-1-Portable-${version}.${ext}"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0"
+  }
+}
