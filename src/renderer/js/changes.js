@@ -82,6 +82,90 @@ export async function undoChange(change) {
 
 export const keepChange = (change) => finish(call('changes.keep', change.checkpointId || change.id), 'Changes kept.');
 
+// ---- restore points ----------------------------------------------------------------------
+const when = (ts) => new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+function describePoint(item) {
+  const names = item.files.map((f) => f.path.split('/').pop());
+  const files = `${names.slice(0, 2).join(', ')}${names.length > 2 ? ` and ${names.length - 2} more` : ''}`;
+  if (item.source === 'rollback') return { icon: 'undo', title: `Went back to before ${when(item.target || item.createdAt)}`, sub: `${plural(item.files.length, 'file')} put back` };
+  if (item.source === 'manual') return { icon: 'save', title: `You saved ${files}`, sub: 'Edited by hand on the Files screen' };
+  if (item.source === 'direct') return { icon: 'spark', title: `Changed part of ${files}`, sub: item.label ? `"${item.label}"` : 'Change this part' };
+  return { icon: 'bolt', title: `Maqi changed ${files}`, sub: item.chat ? `In the chat "${item.chat}"` : 'By the agent' };
+}
+
+/**
+ * The list of every recorded change to the project. Any of them can be gone
+ * back to: the files become what they were just before that change.
+ */
+export function openHistory(workspace) {
+  modal({
+    title: 'Restore points',
+    wide: true,
+    build: () => {
+      const list = h('div', { class: 'history-list' });
+
+      const load = async () => {
+        let items;
+        try { items = await call('changes.history', workspace); } catch (err) { clear(list).append(h('div', { class: 'diff-empty' }, err.message)); return; }
+        clear(list);
+        if (!items.length) {
+          list.append(h('div', { class: 'diff-empty' }, 'No restore points yet. One is made each time Maqi changes your files, and each time you save a file on the Files screen.'));
+          return;
+        }
+        items.forEach((item, index) => {
+          const info = describePoint(item);
+          const undone = item.state === 'undone';
+          const added = item.files.reduce((n, f) => n + (f.added || 0), 0);
+          const removed = item.files.reduce((n, f) => n + (f.removed || 0), 0);
+          // Everything from this change on that is still in effect would be reversed.
+          const reversed = items.slice(0, index + 1).filter((x) => x.state !== 'undone' && x.source !== 'rollback');
+          const actions = h('div', { class: 'row' }, h('button', { class: 'btn small', onclick: () => openReview(item) }, 'Review'));
+          if (!undone && item.source === 'rollback') {
+            const redo = h('button', { class: 'btn small', onclick: () => run(redo, async () => {
+              emit('changes-updated', await call('changes.undo', item.id));
+              toast('Undone: the files are as they were before you went back.', 'ok');
+              await load();
+            }) }, 'Undo going back');
+            actions.append(redo);
+          } else if (!undone) {
+            const back = h('button', { class: 'btn small primary', onclick: async () => {
+              const files = new Set(reversed.flatMap((x) => x.files.map((f) => f.path)));
+              const ok = await confirm({
+                title: 'Go back to before this change?',
+                message: `The project's files will be put back as they were just before this change (${when(item.createdAt)}).\n\n${reversed.length === 1 ? 'This change is' : `This change and the ${plural(reversed.length - 1, 'change')} made after it are`} reversed, in ${plural(files.size, 'file')}. Going back is listed here too, so you can undo it.`,
+                okLabel: 'Go back',
+                danger: true,
+              });
+              if (!ok) return;
+              await run(back, async () => {
+                const result = await call('changes.rollback', workspace, item.id);
+                emit('changes-updated', result.summary);
+                toast(`Went back. ${plural(result.undone.length, 'change')} reversed.`, 'ok');
+                await load();
+              });
+            } }, icon('undo', 14), 'Go back to before this');
+            actions.append(back);
+          }
+          list.append(h('div', { class: `history-row ${undone ? 'undone' : ''}` },
+            h('div', { class: 'history-icon' }, icon(info.icon, 15)),
+            h('div', { class: 'history-main' },
+              h('div', { class: 'history-title' }, h('b', { class: 'truncate' }, info.title),
+                undone ? h('span', { class: 'chip' }, 'Undone') : item.state === 'committed' ? h('span', { class: 'chip accent' }, 'Committed') : null),
+              h('div', { class: 'history-sub truncate' }, `${when(item.createdAt)} · ${info.sub}`, added || removed ? ` · +${added} −${removed}` : '')),
+            actions));
+        });
+      };
+
+      load();
+      return h('div', { class: 'modal-body history' },
+        h('p', { class: 'muted small' }, 'Every change Maqi makes to this project, and every file you save on the Files screen, is a point you can go back to. Going back puts the files as they were just before that change, and can itself be undone.'),
+        list);
+    },
+  });
+}
+
 /** Commit dialog. Explains what to do when git is missing or the folder is not a repository. */
 export async function commitChange(change, workspace) {
   const id = change.checkpointId || change.id;

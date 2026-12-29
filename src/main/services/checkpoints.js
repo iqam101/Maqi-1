@@ -15,10 +15,15 @@ const decode = (b64) => (b64 == null ? null : Buffer.from(b64, 'base64'));
 const asText = (buf) => (buf == null ? '' : ws.looksBinary(buf) ? null : buf.toString('utf8'));
 
 class Recorder {
-  constructor(chatId, workspace) {
+  /**
+   * @param {object} [meta] { source: 'agent' | 'direct' (change this part) | 'manual' (saved in the editor) | 'rollback',
+   *                          label?: string, target?: number, covers?: Array<{id, state}> }
+   */
+  constructor(chatId, workspace, meta = {}) {
     this.id = `cp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     this.chatId = chatId;
     this.workspace = workspace;
+    this.meta = meta;
     this.before = new Map(); // rel path -> Buffer | null (did not exist)
   }
 
@@ -33,7 +38,7 @@ class Recorder {
   }
 
   /** Writes the checkpoint to disk. Returns its summary, or null if nothing really changed. */
-  async finalize() {
+  async finalize(state = 'pending') {
     const files = [];
     for (const [rel, before] of this.before) {
       let after = null;
@@ -48,11 +53,15 @@ class Recorder {
       });
     }
     if (!files.length) return null;
-    const data = { id: this.id, chatId: this.chatId, workspace: this.workspace, createdAt: Date.now(), state: 'pending', files };
+    const data = { id: this.id, chatId: this.chatId, workspace: this.workspace, createdAt: Date.now(), state, source: this.meta.source || 'agent', files };
+    for (const key of ['label', 'target', 'covers']) if (this.meta[key] != null) data[key] = this.meta[key];
     await fsp.writeFile(fileOf(this.id), JSON.stringify(data));
     return summarize(data);
   }
 }
+
+// Checkpoints written before sources were recorded: "change this part" used the chat id 'direct'.
+const sourceOf = (data) => data.source || (data.chatId === 'direct' ? 'direct' : 'agent');
 
 function summarize(data) {
   return {
@@ -61,6 +70,9 @@ function summarize(data) {
     workspace: data.workspace,
     createdAt: data.createdAt,
     state: data.state,
+    source: sourceOf(data),
+    label: data.label || '',
+    target: data.target || 0,
     files: data.files.map((f) => {
       const before = asText(decode(f.before));
       const after = asText(decode(f.after));
@@ -87,22 +99,41 @@ async function fileDiff(id, rel) {
   return { path: rel, status: file.status, binary: false, ...unified(before, after, 3) };
 }
 
-/** Puts files back the way they were. `only` limits the undo to some paths. */
+/** Writes one file back as it was before a change (or removes it if the change created it). */
+async function restoreFile(workspace, file) {
+  const abs = ws.resolveInside(workspace, file.path);
+  if (file.before === null) await fsp.rm(abs, { force: true });
+  else {
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    await fsp.writeFile(abs, decode(file.before));
+  }
+}
+
+/**
+ * Puts files back the way they were. `only` limits the undo to some paths.
+ * Undoing a "went back" entry also marks the changes it had reversed as in
+ * effect again; those are returned as `revived`.
+ * @returns {Promise<{restored: string[], revived: Array<object>}>}
+ */
 async function undo(id, only) {
   const data = await load(id);
   const restored = [];
   for (const file of data.files) {
     if (only && !only.includes(file.path)) continue;
-    const abs = ws.resolveInside(data.workspace, file.path);
-    if (file.before === null) await fsp.rm(abs, { force: true });
-    else {
-      await fsp.mkdir(path.dirname(abs), { recursive: true });
-      await fsp.writeFile(abs, decode(file.before));
-    }
+    await restoreFile(data.workspace, file);
     restored.push(file.path);
   }
-  if (!only) await setState(id, 'undone');
-  return restored;
+  const revived = [];
+  if (!only) {
+    await setState(id, 'undone');
+    for (const cover of data.covers || []) {
+      try {
+        const earlier = await load(cover.id);
+        if (earlier.state === 'undone') revived.push(await setState(cover.id, cover.state));
+      } catch { /* that checkpoint is gone */ }
+    }
+  }
+  return { restored, revived };
 }
 
 async function setState(id, state) {
@@ -112,17 +143,53 @@ async function setState(id, state) {
   return summarize(data);
 }
 
-async function listForWorkspace(workspace) {
+async function loadAll(workspace) {
   const names = await fsp.readdir(paths.checkpointsDir).catch(() => []);
   const out = [];
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     try {
       const data = JSON.parse(await fsp.readFile(path.join(paths.checkpointsDir, name), 'utf8'));
-      if (path.resolve(data.workspace) === path.resolve(workspace)) out.push(summarize(data));
+      if (path.resolve(data.workspace) === path.resolve(workspace)) out.push(data);
     } catch { /* skip damaged file */ }
   }
-  return out.sort((a, b) => b.createdAt - a.createdAt).slice(0, 30);
+  return out;
 }
 
-module.exports = { Recorder, get, fileDiff, undo, setState, listForWorkspace };
+/** Changes waiting for review (or, with `state: null`, every recorded change), newest first. */
+async function listForWorkspace(workspace, { state = 'pending', limit = 30 } = {}) {
+  const all = await loadAll(workspace);
+  return all.filter((d) => !state || d.state === state).sort((a, b) => b.createdAt - a.createdAt).slice(0, limit).map(summarize);
+}
+
+/** Every recorded change to this project, newest first: the restore points. */
+const history = (workspace, limit = 150) => listForWorkspace(workspace, { state: null, limit });
+
+/**
+ * Goes back to a restore point: the project's files become what they were
+ * just before change `id`. That change and every later one still in effect
+ * are reversed, newest first. The going-back is recorded as an entry of its
+ * own, so it can be undone like any other change.
+ * @returns {Promise<{summary: object|null, undone: Array<object>}>}
+ */
+async function rollback(workspace, id) {
+  const all = (await loadAll(workspace)).sort((a, b) => a.createdAt - b.createdAt);
+  const at = all.findIndex((d) => d.id === id);
+  if (at < 0) throw new Error('That restore point no longer exists.');
+  // Entries already undone have no effect on the files any more. A "went back"
+  // entry only reversed others, so the same holds for it.
+  const covered = all.slice(at).filter((d) => d.state !== 'undone' && sourceOf(d) !== 'rollback').reverse();
+  if (!covered.length) throw new Error('The project is already at that point: those changes were undone earlier.');
+  const recorder = new Recorder('', workspace, { source: 'rollback', target: all[at].createdAt, covers: covered.map((d) => ({ id: d.id, state: d.state })) });
+  const undone = [];
+  for (const data of covered) {
+    for (const file of data.files) {
+      await recorder.capture(file.path);
+      await restoreFile(workspace, file);
+    }
+    undone.push(await setState(data.id, 'undone'));
+  }
+  return { summary: await recorder.finalize('kept'), undone };
+}
+
+module.exports = { Recorder, get, fileDiff, undo, setState, listForWorkspace, history, rollback };

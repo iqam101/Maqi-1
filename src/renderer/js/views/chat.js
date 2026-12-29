@@ -5,7 +5,7 @@ import { state, call, on, emit, listen, selectedModel, setSetting } from '../sta
 import { renderMarkdown } from '../markdown.js';
 import { toast, toastError } from '../ui.js';
 import { createTree } from '../tree.js';
-import { fileRow, openReview, undoChange, keepChange, commitChange } from '../changes.js';
+import { fileRow, openReview, openHistory, undoChange, keepChange, commitChange } from '../changes.js';
 import { startRain } from '../rain.js';
 import { connectFolder, disconnectFolder, openFolder, goto } from '../actions.js';
 import { openModelPicker } from '../modelPicker.js';
@@ -73,7 +73,9 @@ function changesNode(m) {
       `${m.files.length} file${m.files.length === 1 ? '' : 's'} changed`,
       pending ? null : h('span', { class: `chip state ${m.state === 'undone' ? '' : 'accent'}` }, STATE_LABEL[m.state] || m.state)),
     h('div', { class: 'changes-files' }, m.files.map((f) => fileRow(f, () => openReview(m, f.path)))));
-  const actions = h('div', { class: 'changes-actions' }, h('button', { class: 'btn small', onclick: () => openReview(m) }, icon('eye', 14), 'Review'));
+  const actions = h('div', { class: 'changes-actions' },
+    h('button', { class: 'btn small', onclick: () => openReview(m) }, icon('eye', 14), 'Review'),
+    h('button', { class: 'btn small ghost', title: 'Go back to how the project was before this or any earlier change', onclick: () => openHistory(chat && chat.workspace ? chat.workspace : state.workspace) }, 'Restore points'));
   if (pending) {
     actions.append(
       h('button', { class: 'btn small danger', onclick: () => undoChange(m) }, icon('undo', 14), 'Undo'),

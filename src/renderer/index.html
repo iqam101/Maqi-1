@@ -2,7 +2,7 @@
 <html lang="en" data-theme="matrix" data-mode="dark">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src http://127.0.0.1:* http://localhost:* https://localhost:*; object-src 'none'; base-uri 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Maqi 1</title>
   <link rel="stylesheet" href="styles/themes.css">
@@ -25,6 +25,7 @@
     <main class="views" id="views">
       <section class="view" id="view-chat" data-view="chat"></section>
       <section class="view" id="view-files" data-view="files" hidden></section>
+      <section class="view" id="view-preview" data-view="preview" hidden></section>
       <section class="view" id="view-models" data-view="models" hidden></section>
       <section class="view" id="view-settings" data-view="settings" hidden></section>
     </main>

@@ -77,6 +77,34 @@
 .diff-gap { height: 22px; margin: 4px 0; border-top: 1px dashed var(--border); border-bottom: 1px dashed var(--border); background: var(--surface); }
 .diff-empty { padding: 30px; color: var(--text-dim); font-family: var(--font-ui); }
 
+/* ---- preview: the project running on this PC ------------------------------------ */
+.preview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.preview-bar { display: flex; align-items: center; gap: 8px; min-height: 46px; padding: 7px 12px; border-bottom: 1px solid var(--border); flex: none; }
+.preview-bar .select { flex: 0 1 300px; min-width: 150px; height: 30px; }
+.preview-bar .input { height: 30px; font-family: var(--font-mono); font-size: .9em; }
+.preview-bar .input:not(.address) { flex: 1 1 220px; min-width: 120px; }
+.preview-bar .address { flex: 2 1 240px; min-width: 140px; }
+.preview-bar .sep { width: 1px; height: 20px; background: var(--border); flex: none; }
+.preview-bar .btn.active { color: var(--accent); background: var(--accent-soft); }
+.preview-stage { flex: 1; min-height: 0; display: flex; }
+/* Web pages expect a white canvas unless they set their own background. */
+.preview-frame { flex: 1; width: 100%; height: 100%; border: 0; background: #fff; }
+.preview-log { flex: none; max-height: 34%; overflow: auto; border-top: 1px solid var(--border); background: var(--code-bg); }
+.preview-log pre { margin: 0; padding: 10px 14px; font-family: var(--font-mono); font-size: .86em; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-dim); user-select: text; }
+
+/* ---- restore points ------------------------------------------------------------- */
+.history { flex: 1; }
+.history-list { display: flex; flex-direction: column; }
+.history-row { display: flex; align-items: center; gap: 12px; padding: 10px 4px; border-top: 1px solid var(--border); }
+.history-row:first-child { border-top: 0; }
+.history-row.undone .history-main, .history-row.undone .history-icon { opacity: .55; }
+.history-icon { flex: none; width: 30px; height: 30px; display: grid; place-items: center; border-radius: 8px; background: var(--surface-2); color: var(--accent); }
+.history-main { flex: 1; min-width: 0; }
+.history-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.history-title b { font-weight: 600; min-width: 0; }
+.history-sub { color: var(--text-dim); font-size: .88em; }
+.history-row .row { flex: none; }
+
 /* ---- models view -------------------------------------------------------------- */
 .tabs { display: inline-flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--border); }
 .tabs button { height: 32px; padding: 0 16px; font: inherit; font-weight: 600; color: var(--text-dim); background: transparent; border: 0; border-radius: 7px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }

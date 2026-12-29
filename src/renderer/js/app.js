@@ -6,13 +6,16 @@ import { goto, refreshLocal } from './actions.js';
 import { mountModelPicker } from './modelPicker.js';
 import * as chatView from './views/chat.js';
 import * as filesView from './views/files.js';
+import * as previewView from './views/preview.js';
 import * as modelsView from './views/models.js';
 import * as settingsView from './views/settings.js';
+import { openCloneDialog } from './github.js';
 
-const VIEWS = { chat: chatView, files: filesView, models: modelsView, settings: settingsView };
+const VIEWS = { chat: chatView, files: filesView, preview: previewView, models: modelsView, settings: settingsView };
 const NAV = [
   ['chat', 'Chat', 'chat'],
   ['files', 'Files', 'folder'],
+  ['preview', 'Preview', 'play'],
   ['models', 'Models', 'cpu'],
   ['settings', 'Settings', 'settings'],
 ];
@@ -93,6 +96,8 @@ function buildSidebar() {
     els.nav[id] = h('button', { class: 'nav-item', dataset: { nav: id }, onclick: () => goto(id) }, icon(ico), label);
     side.append(els.nav[id]);
   }
+  // Not a screen of its own: opens the "clone a repository" window from anywhere.
+  side.append(h('button', { class: 'nav-item', dataset: { nav: 'github' }, title: 'Clone a GitHub repository to this PC and open it', onclick: () => openCloneDialog() }, icon('branch'), 'GitHub'));
   side.append(h('div', { class: 'side-label' }, 'Recent chats'), els.chats, els.foot);
 }
 

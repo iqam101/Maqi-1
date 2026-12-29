@@ -9,6 +9,7 @@ const { DownloadManager } = require('./services/downloader');
 const { LlamaRuntime } = require('./services/llamaRuntime');
 const { ChatRunner } = require('./services/agent/runner');
 const { QuickEdit } = require('./services/agent/quickEdit');
+const { ProjectRunner } = require('./services/preview');
 const { Updater } = require('./services/updater');
 const ipc = require('./ipc');
 
@@ -39,6 +40,7 @@ const downloads = new DownloadManager();
 const runtime = new LlamaRuntime(downloads);
 const runner = new ChatRunner({ runtime, emit: (chatId, type, data) => send('chat:event', { chatId, type, ...(data || {}) }) });
 const quick = new QuickEdit({ runtime, runner, emit: (id, type, data) => send('edit:event', { id, type, ...(data || {}) }) });
+const preview = new ProjectRunner();
 const updater = new Updater({
   downloads,
   currentVersion: app.getVersion(),
@@ -48,6 +50,7 @@ const updater = new Updater({
 
 downloads.on('progress', (job) => send('download:progress', job));
 runtime.on('status', (status) => send('engine:status', status));
+preview.on('update', (status) => send('run:event', status));
 store.onChange(() => send('settings:changed', store.publicView()));
 
 function serveApp() {
@@ -122,7 +125,7 @@ if (!app.requestSingleInstanceLock() && !selfTestArg) {
   app.whenReady().then(() => {
     app.setAppUserModelId('com.iqam101.maqi1');
     serveApp();
-    ipc.register({ getWindow: () => mainWindow, downloads, runtime, runner, quick, updater, send });
+    ipc.register({ getWindow: () => mainWindow, downloads, runtime, runner, quick, preview, updater, send });
     createWindow();
     if (selfTestArg) require('./selftest').run(mainWindow, selfTestArg.slice('--selftest='.length));
   });
@@ -131,6 +134,7 @@ if (!app.requestSingleInstanceLock() && !selfTestArg) {
   app.on('before-quit', () => {
     runner.stopAll();
     quick.stopAll();
+    preview.killNow();
     runtime.killNow();
     store.flush();
   });

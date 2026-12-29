@@ -18,7 +18,7 @@ const anthropic = require('./services/providers/anthropic');
 const ollama = require('./services/ollama');
 const github = require('./services/github');
 
-function register({ getWindow, downloads, runtime, runner, quick, updater, send }) {
+function register({ getWindow, downloads, runtime, runner, quick, preview, updater, send }) {
   // Folders the user has connected. File calls are refused for anything else.
   const roots = new Set();
   const allow = (dir) => { if (dir) roots.add(path.resolve(dir)); };
@@ -76,10 +76,16 @@ function register({ getWindow, downloads, runtime, runner, quick, updater, send 
     return custom && custom.trim() ? custom.trim() : path.join(app.getPath('documents'), 'Maqi Projects');
   }
 
+  /** Keeps the "files changed" card in the chat in step with a change's new state. */
+  function noteState(summary) {
+    if (!summary.chatId) return;
+    chats.setChangeState(summary.chatId, summary.id, summary.state);
+    send('chat:event', { chatId: summary.chatId, type: 'change-state', checkpointId: summary.id, state: summary.state });
+  }
+
   async function finishChange(id, state) {
     const summary = await checkpoints.setState(id, state);
-    chats.setChangeState(summary.chatId, id, state);
-    send('chat:event', { chatId: summary.chatId, type: 'change-state', checkpointId: id, state });
+    noteState(summary);
     return summary;
   }
 
@@ -194,7 +200,15 @@ function register({ getWindow, downloads, runtime, runner, quick, updater, send 
     'ws.close': () => { store.set('lastWorkspace', ''); },
     'ws.list': (dir, rel) => ws.listDir(root(dir), rel || ''),
     'ws.read': (dir, rel) => ws.readText(root(dir), rel),
-    'ws.write': (dir, rel, content) => ws.writeText(root(dir), rel, String(content)),
+    'ws.write': async (dir, rel, content) => {
+      // A save from the editor is a restore point too, so it can be gone back over.
+      const base = root(dir);
+      const recorder = new checkpoints.Recorder('', base, { source: 'manual' });
+      await recorder.capture(rel);
+      const written = await ws.writeText(base, rel, String(content));
+      await recorder.finalize('kept').catch(() => null);
+      return written;
+    },
     'ws.reveal': (dir, rel) => shell.showItemInFolder(ws.resolveInside(root(dir), rel || '.')),
     'project.info': (dir) => project.describe(root(dir)),
 
@@ -204,12 +218,34 @@ function register({ getWindow, downloads, runtime, runner, quick, updater, send 
       startLine: input.startLine, endLine: input.endLine, instruction: input.instruction,
     }),
     'edit.stop': (id) => quick.stop(String(id)),
-    'edit.apply': (input) => quick.apply({ root: root(input.dir), rel: String(input.rel), base: input.base, content: input.content }),
+    'edit.apply': (input) => quick.apply({ root: root(input.dir), rel: String(input.rel), base: input.base, content: input.content, label: input.label }),
+
+    // ---- run the project on this PC and look at it ------------------------------
+    'run.suggest': (dir) => preview.suggest(root(dir)),
+    'run.start': (input) => preview.start({ root: root(input.dir), kind: input.kind === 'static' ? 'static' : 'command', command: input.command, entry: input.entry }),
+    'run.stop': async () => { await preview.stop(); return preview.status(); },
+    'run.status': () => preview.status(),
+    'run.setUrl': (url) => preview.setUrl(url),
 
     // ---- agent changes (review / undo / commit) ---------------------------------
     'changes.list': (dir) => checkpoints.listForWorkspace(root(dir)),
     'changes.diff': (id, rel) => checkpoints.fileDiff(id, rel),
-    'changes.undo': async (id) => { await checkpoints.undo(id); return finishChange(id, 'undone'); },
+    'changes.undo': async (id) => {
+      const { revived } = await checkpoints.undo(id);
+      for (const change of revived) noteState(change);
+      return finishChange(id, 'undone');
+    },
+    // Restore points: every recorded change to the project, and going back to before one of them.
+    'changes.history': async (dir) => (await checkpoints.history(root(dir))).map((change) => {
+      let chat = '';
+      if (change.source === 'agent') { try { chat = chats.load(change.chatId).title; } catch { /* chat was deleted */ } }
+      return { ...change, chat };
+    }),
+    'changes.rollback': async (dir, id) => {
+      const result = await checkpoints.rollback(root(dir), id);
+      for (const change of result.undone) noteState(change);
+      return result;
+    },
     'changes.keep': (id) => finishChange(id, 'kept'),
     'changes.commit': async (id, message) => {
       const summary = await checkpoints.get(id);

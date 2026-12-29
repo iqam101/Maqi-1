@@ -22,7 +22,9 @@ Windows may show a "Windows protected your PC" notice because the installer is n
 | **Agent** | Connect a folder; the agent lists, reads, searches, edits, creates and deletes files inside it and can run commands (asking first by default). It can never touch anything outside the connected folder. It is told which languages and frameworks the project uses and which tools are installed on the PC, changes only the part you asked about, and refuses to save a file with "rest of the code" in place of real lines. |
 | **Change this part** | On the Files screen, select lines (drag in the code, or on the line numbers), type what should change and press **Change**. The model rewrites only those lines, you see the difference, and **Apply** saves it. This needs no tool calling, so it works well with small local models. |
 | **Review, undo, commit** | Every edit is recorded. Review the diff, undo everything with one click, keep it, or commit it with git. |
-| **GitHub** | Clone a repository from a link or from your own list, edit it, then pull and push from the Files screen. Connect your account in Settings with a personal access token to use private repositories and push. |
+| **Restore points** | Every change by Maqi and every file you save on the Files screen is a point you can go back to. **Restore points** (Files screen, or on a "files changed" card in the chat) lists them; **Go back to before this** puts the project's files as they were just before that change, and going back can itself be undone. |
+| **Preview** | Run the project on your PC and see its pages inside the app, or press **Browser** to open them in your browser. Plain HTML sites are served straight from the folder and reload when a file changes; other projects start with their own command (`npm run dev`, `php -S`, Django, or one you type). The page is only reachable from your own PC. |
+| **GitHub** | The **GitHub** button in the sidebar clones a repository from a link or from your own list and opens it. Edit it, then pull and push from the Files screen. Connect your account in Settings with a personal access token to use private repositories and push. |
 | **Files** | Browse the project, read files with syntax colouring, edit and save. |
 | **Themes** | Matrix (default), Ocean, Amethyst, Ember and Slate, each in dark and light, plus text size. |
 | **Updates** | Settings > Updates > Check for updates downloads the newest release from this repository and installs it. |
@@ -71,7 +73,8 @@ src/
       providers/           Anthropic (official SDK) and OpenAI-compatible APIs
       agent/               tools, prompts, the agent loop, "change this part" (quickEdit.js)
       project.js           the project's languages, frameworks and installed tools
-      checkpoints.js       records edits for review and undo
+      checkpoints.js       records edits for review, undo and restore points
+      preview.js           runs the project locally (file server or its start command)
       git.js  github.js    git commands, GitHub account and repositories
       updater.js           checks GitHub releases and runs the installer
       workspace.js diff.js hardware.js chats.js

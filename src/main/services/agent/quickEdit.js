@@ -188,10 +188,10 @@ class QuickEdit {
    * Saves a proposed change. It is recorded like an agent change, so it shows
    * under "Changes by Maqi" and can be reviewed, undone, kept or committed.
    */
-  async apply({ root, rel, base, content }) {
+  async apply({ root, rel, base, content, label }) {
     const file = await ws.readText(root, rel);
     if (file.content !== String(base)) throw new Error(`${rel} was changed after this suggestion was made. Ask again so the change fits the file as it is now.`);
-    const recorder = new Recorder('direct', root);
+    const recorder = new Recorder('direct', root, { source: 'direct', label: String(label || '').slice(0, 140) });
     await recorder.capture(rel);
     await ws.writeText(root, rel, String(content));
     return recorder.finalize();

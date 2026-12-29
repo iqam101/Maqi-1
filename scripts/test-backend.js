@@ -25,6 +25,7 @@ const ws = require('../src/main/services/workspace');
 const { ChatRunner } = require('../src/main/services/agent/runner');
 const { QuickEdit } = require('../src/main/services/agent/quickEdit');
 const project = require('../src/main/services/project');
+const { ProjectRunner } = require('../src/main/services/preview');
 const { isNewer } = require('../src/main/services/updater');
 const localModels = require('../src/main/services/localModels');
 const github = require('../src/main/services/github');
@@ -575,6 +576,109 @@ async function runTurn(runner, events, payload) {
     await assert.rejects(quick.propose({ id: 'd', root, rel: 'src/app.js', instruction: '  ' }), /Say what to change/);
     fake.server.close();
     assert.ok(fs.readFileSync(path.join(root, 'src', 'app.js'), 'utf8').includes('return "hello";'));
+  });
+
+  await test('restore points: go back to before any change, and undo going back', async () => {
+    const root = makeProject();
+    const file = path.join(root, 'src', 'app.js');
+    const read = () => fs.readFileSync(file, 'utf8');
+    const v0 = read();
+    const change = async (source, from, to, extra) => {
+      const recorder = new checkpoints.Recorder(source === 'agent' ? 'chat_x' : '', root, { source });
+      await recorder.capture('src/app.js');
+      fs.writeFileSync(file, read().replace(from, to));
+      if (extra) { await recorder.capture(extra); fs.writeFileSync(path.join(root, extra), 'new\n'); }
+      const summary = await recorder.finalize(source === 'agent' ? 'pending' : 'kept');
+      await new Promise((r) => setTimeout(r, 15)); // restore points are ordered by time
+      return summary;
+    };
+    const a = await change('agent', '"hello"', '"one"');
+    const v1 = read();
+    const b = await change('manual', '"one"', '"two"');
+    const c = await change('agent', '"two"', '"three"', 'extra.txt');
+    const v3 = read();
+    assert.deepStrictEqual((await checkpoints.history(root)).map((h) => h.source), ['agent', 'manual', 'agent']);
+    assert.strictEqual((await checkpoints.listForWorkspace(root)).length, 2, 'only the agent changes wait for review');
+
+    // Back to before the hand edit: b and c are reversed, a stays.
+    const back = await checkpoints.rollback(root, b.id);
+    assert.strictEqual(read(), v1);
+    assert.ok(!fs.existsSync(path.join(root, 'extra.txt')), 'a file made after that point is removed');
+    assert.deepStrictEqual(back.undone.map((u) => u.id), [c.id, b.id]);
+    assert.strictEqual((await checkpoints.get(a.id)).state, 'pending');
+    assert.strictEqual(back.summary.source, 'rollback');
+    await assert.rejects(checkpoints.rollback(root, c.id), /already at that point/);
+
+    // Undo going back: the files and the states of b and c return.
+    const undone = await checkpoints.undo(back.summary.id);
+    assert.strictEqual(read(), v3);
+    assert.ok(fs.existsSync(path.join(root, 'extra.txt')));
+    assert.deepStrictEqual(undone.revived.map((r) => `${r.id}:${r.state}`).sort(), [`${b.id}:kept`, `${c.id}:pending`].sort());
+
+    // All the way back, across the earlier (now undone) going-back entry.
+    await new Promise((r) => setTimeout(r, 15));
+    const first = await checkpoints.rollback(root, a.id);
+    assert.strictEqual(read(), v0);
+    assert.strictEqual(first.undone.length, 3);
+    assert.strictEqual(first.summary.target, (await checkpoints.get(a.id)).createdAt);
+  });
+
+  await test('preview: the folder is served on this PC only, and nothing outside it', async () => {
+    const root = makeProject();
+    fs.writeFileSync(path.join(root, 'index.html'), '<h1>Home</h1>');
+    fs.writeFileSync(path.join(root, 'about.html'), '<h1>About</h1>');
+    fs.writeFileSync(path.join(root, 'style.css'), 'h1{color:red}');
+    fs.writeFileSync(path.join(root, '..', 'secret.txt'), 'secret');
+    const runs = new ProjectRunner();
+    const plan = await runs.suggest(root);
+    assert.deepStrictEqual(plan.options.map((o) => `${o.kind}:${o.entry || o.command}`), ['static:index.html']);
+    const status = await runs.start({ root, kind: 'static', entry: 'index.html' });
+    assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/$/.test(status.url), status.url);
+    assert.strictEqual(status.state, 'running');
+    const get = (pathname, host) => new Promise((resolve, reject) => {
+      const u = new URL(status.url);
+      const req = http.request({ host: '127.0.0.1', port: u.port, path: pathname, headers: host ? { Host: host } : {} }, (res) => {
+        let body = '';
+        res.on('data', (d) => { body += d; });
+        res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], body }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    const home = await get('/');
+    assert.ok(home.status === 200 && home.body === '<h1>Home</h1>' && /text\/html/.test(home.type));
+    assert.strictEqual((await get('/about')).body, '<h1>About</h1>', 'a page works without its .html');
+    assert.ok(/text\/css/.test((await get('/style.css')).type));
+    assert.strictEqual((await get('/missing.html')).status, 404);
+    const escape = await get('/..%2fsecret.txt');
+    assert.ok(escape.status === 403 && escape.body === 'Forbidden', `${escape.status} ${escape.body}`);
+    assert.strictEqual((await get('/', 'evil.example')).status, 403, 'a made-up host name is refused');
+    await runs.stop();
+    assert.strictEqual(runs.status().state, 'stopped');
+    await assert.rejects(get('/'), 'the server is gone after Stop');
+  });
+
+  await test('preview: a start command runs, its address is found, and Stop ends it', async () => {
+    const root = makeProject();
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { dev: 'node server.js' }, dependencies: { 'left-pad': '1.0.0' } }));
+    fs.writeFileSync(path.join(root, 'server.js'), 'require("http").createServer((q, s) => s.end("up")).listen(0, "127.0.0.1", function () { console.log("  Local:   http://0.0.0.0:" + this.address().port + "/"); });\n');
+    const runs = new ProjectRunner();
+    const plan = await runs.suggest(root);
+    assert.strictEqual(plan.options[0].command, 'npm run dev');
+    assert.strictEqual(plan.install.command, 'npm install', 'packages are not downloaded yet');
+    const ready = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no address after 40 s: ${runs.status().log}`)), 40000);
+      runs.on('update', (s) => { if (s.url || s.state === 'failed') { clearTimeout(timer); resolve(s); } });
+    });
+    await runs.start({ root, kind: 'command', command: 'node server.js' });
+    const status = await ready;
+    assert.strictEqual(status.state, 'running', status.log);
+    assert.ok(/^http:\/\/localhost:\d+\/$/.test(status.url), status.url);
+    assert.strictEqual(await (await fetch(status.url.replace('localhost', '127.0.0.1'))).text(), 'up');
+    await runs.stop();
+    assert.strictEqual(runs.status().state, 'stopped');
+    await assert.rejects(fetch(status.url.replace('localhost', '127.0.0.1')), 'the project is no longer running');
+    await assert.rejects(runs.start({ root, kind: 'command', command: '  ' }), /Type the command/);
   });
 
   await test('plain chat works and a provider error is shown, not thrown', async () => {

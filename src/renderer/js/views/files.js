@@ -5,7 +5,7 @@ import { state, call, on, emit, listen, selectedModel } from '../state.js';
 import { highlight } from '../markdown.js';
 import { toast, toastError, run, emptyState, confirm } from '../ui.js';
 import { createTree } from '../tree.js';
-import { fileRow, renderDiff, openReview, undoChange, keepChange, commitChange } from '../changes.js';
+import { fileRow, renderDiff, openReview, openHistory, undoChange, keepChange, commitChange } from '../changes.js';
 import { connectFolder, openFolder, disconnectFolder, goto } from '../actions.js';
 import { openCloneDialog } from '../github.js';
 import { openModelPicker } from '../modelPicker.js';
@@ -153,7 +153,7 @@ async function applyChange(button) {
   const file = current;
   const { result } = file.ai;
   await run(button, async () => {
-    const summary = await call('edit.apply', { dir: state.workspace, rel: file.rel, base: result.base, content: result.content });
+    const summary = await call('edit.apply', { dir: state.workspace, rel: file.rel, base: result.base, content: result.content, label: file.ask });
     const fresh = await call('ws.read', state.workspace, file.rel);
     Object.assign(file, { content: fresh.content, size: fresh.size, ai: null, sel: null, ask: '' });
     toast(summary ? 'Changed. You can review or undo it under "Changes by Maqi".' : 'Nothing needed to change.', 'ok');
@@ -229,7 +229,7 @@ function renderViewer() {
       file.dirty = false;
       toast('Saved.', 'ok');
       renderViewer();
-      refreshSide();
+      emit('files-changed', file.rel); // the side panel, and a running preview, follow the save
     }) }, icon('save', 14), 'Save');
     head.append(h('button', { class: 'btn small', onclick: () => { file.editing = false; file.dirty = false; renderViewer(); } }, 'Cancel'), save);
     body.append(area);
@@ -254,6 +254,7 @@ function renderViewer() {
     body.append(code);
     head.append(
       h('button', { class: 'btn small ghost', title: 'Mention this file (and the selected lines) in the chat', onclick: () => { emit('mention', file.sel ? { rel: file.rel, from: file.sel.from, to: file.sel.to } : file.rel); goto('chat'); } }, icon('at', 14), 'Ask Maqi'),
+      /\.html?$/i.test(file.rel) ? h('button', { class: 'btn small ghost', title: 'See this page running, here or in your browser', onclick: () => goto('preview', { entry: file.rel }) }, icon('play', 14), 'Preview') : null,
       h('button', { class: 'btn small ghost', title: 'Show in File Explorer', onclick: () => call('ws.reveal', state.workspace, file.rel).catch(toastError) }, icon('external', 14)),
       file.truncated ? h('span', { class: 'chip warn' }, 'Too large to edit') : h('button', { class: 'btn small', title: 'Type in the file yourself', onclick: () => { file.editing = true; renderViewer(); } }, icon('edit', 14), 'Edit'));
     if (!file.truncated) bar = askBar(file);
@@ -291,7 +292,8 @@ async function refreshSide() {
   }
 
   const pending = changes.filter((c) => c.state === 'pending');
-  const changeSection = h('div', { class: 'side-section' }, h('h4', null, 'Changes by Maqi', h('span', { class: 'grow' }), pending.length ? h('span', { class: 'chip accent' }, pending.length) : null));
+  const changeSection = h('div', { class: 'side-section' }, h('h4', null, 'Changes by Maqi', h('span', { class: 'grow' }), pending.length ? h('span', { class: 'chip accent' }, pending.length) : null,
+    h('button', { class: 'btn small', title: 'Go back to how the project was before any earlier change', onclick: () => openHistory(root) }, icon('undo', 13), 'Restore points')));
   if (!pending.length) changeSection.append(h('p', { class: 'muted small' }, 'Nothing waiting for review. When Maqi edits files, the changes appear here so you can review, undo, keep or commit them.'));
   for (const change of pending) {
     changeSection.append(h('div', { class: 'mini-change' },

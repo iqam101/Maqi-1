@@ -2,7 +2,7 @@
 // The only bridge between the page and the main process.
 const { contextBridge, ipcRenderer } = require('electron');
 
-const EVENTS = new Set(['chat:event', 'download:progress', 'engine:status', 'settings:changed', 'git:progress', 'edit:event']);
+const EVENTS = new Set(['chat:event', 'download:progress', 'engine:status', 'settings:changed', 'git:progress', 'edit:event', 'run:event']);
 
 contextBridge.exposeInMainWorld('maqi', {
   async call(name, ...args) {
