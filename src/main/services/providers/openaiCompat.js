@@ -57,6 +57,7 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, params = {}
   const body = { model, messages, stream: true };
   if (typeof params.temperature === 'number') body.temperature = params.temperature;
   if (params.maxTokens > 0) body.max_tokens = params.maxTokens;
+  if (Array.isArray(params.stop) && params.stop.length) body.stop = params.stop;
   if (tools && tools.length) {
     body.tools = tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
   }
@@ -65,9 +66,9 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, params = {}
   const send = (payload) => fetch(url, { method: 'POST', headers: headers(apiKey, extraHeaders), body: JSON.stringify(payload), signal });
 
   let res = await send(body);
-  if (res.status === 400 && ('temperature' in body || 'max_tokens' in body)) {
+  if (res.status === 400 && ('temperature' in body || 'max_tokens' in body || 'stop' in body)) {
     // Some models (reasoning models in particular) reject sampling settings.
-    const { temperature, max_tokens, ...plain } = body; // eslint-disable-line no-unused-vars
+    const { temperature, max_tokens, stop, ...plain } = body; // eslint-disable-line no-unused-vars
     const retry = await send(plain);
     if (retry.ok) res = retry; else throw await explain(retry);
   }
@@ -106,9 +107,13 @@ async function streamChat({ baseUrl, apiKey, model, messages, tools, params = {}
     if (choice.finish_reason) stopReason = choice.finish_reason;
   }
 
-  const toolCalls = [...calls.values()].filter((c) => c.name).map((c, i) => {
+  const named = [...calls.values()].filter((c) => c.name);
+  const toolCalls = named.map((c, i) => {
     const call = { id: c.id || `call_${Date.now().toString(36)}_${i}`, name: c.name, args: {} };
     try { call.args = c.argsText.trim() ? JSON.parse(c.argsText) : {}; } catch { call.argsError = 'The tool arguments were not valid JSON.'; }
+    // Calls arrive one after another, so when the output limit ends the reply
+    // only the last one can be half-written. Arguments that parse are whole.
+    if (stopReason === 'length' && i === named.length - 1 && (call.argsError || !c.argsText.trim())) call.incomplete = true;
     return call;
   });
 

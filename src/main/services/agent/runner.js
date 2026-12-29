@@ -188,6 +188,7 @@ class ChatRunner {
     };
 
     const maxSteps = agentMode ? Math.max(1, Number(settings.agent.maxSteps) || 25) : 1;
+    let stalled = 0; // cut-off replies in a row that completed no step
     for (let step = 0; step < maxSteps; step++) {
       const assistant = { id: chats.newId('m'), role: 'assistant', content: '', reasoning: '', model: target.model, providerId: target.id, ts: Date.now(), streaming: true };
       chat.messages.push(assistant);
@@ -196,12 +197,17 @@ class ChatRunner {
 
       const live = this.liveStream(chatId, assistant.id);
       let result;
+      let blanks = 0;
       try {
         for (;;) {
           try {
             // The message being filled in is not part of its own prompt.
             const history = chat.messages.slice(0, -1);
             result = await this.callModel({ target, baseUrl, contextSize, system, history, toolMode, live, signal });
+            // A blank reply gets one more try. Small models sometimes open by
+            // inventing a tool result, which is cut before anything is written.
+            const blank = target.type !== 'anthropic' && !(result.toolCalls || []).length && !textTools.splitThink(result.content || '').rest.trim();
+            if (blank && !signal.aborted && blanks++ < 1) { live.reset(); continue; }
             break;
           } catch (err) {
             const unsupported = err instanceof openai.ProviderError && [400, 404, 422, 501].includes(err.status);
@@ -229,14 +235,33 @@ class ChatRunner {
       let content = think.rest;
       let calls = result.toolCalls || [];
       if (toolMode === 'text') {
-        const parsed = textTools.parse(content);
+        const parsed = textTools.parse(content, TOOLS.map((t) => t.name));
         content = parsed.clean;
-        calls = parsed.calls;
+        // Small models sometimes repeat a block word for word; once is enough.
+        const seen = new Set();
+        calls = parsed.calls.filter((c) => {
+          const key = c.name + JSON.stringify(c.args);
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
       }
+
+      // A reply that ran into the output limit can end in a half-written tool
+      // call. Everything before that last call arrived whole and is safe to run.
+      const cutOff = target.type === 'anthropic' ? result.stopReason === 'max_tokens' : result.stopReason === 'length';
+      for (const call of calls) {
+        if (!call.incomplete) continue;
+        if (!cutOff) { delete call.incomplete; continue; }
+        // Keep only what identifies the step; the partial input is of no use.
+        call.args = call.args && typeof call.args.path === 'string' ? { path: call.args.path } : {};
+        delete call.argsError;
+      }
+
       assistant.content = content;
       assistant.reasoning = [result.reasoning, think.reasoning].filter(Boolean).join('\n').trim();
       assistant.streaming = false;
-      if (calls.length) assistant.toolCalls = calls.map((c) => ({ id: c.id, name: c.name, args: c.args, ...(c.argsError ? { argsError: c.argsError } : {}) }));
+      if (calls.length) assistant.toolCalls = calls.map((c) => ({ id: c.id, name: c.name, args: c.args, ...(c.argsError ? { argsError: c.argsError } : {}), ...(c.incomplete ? { incomplete: true } : {}) }));
       if (result.raw) assistant.raw = { anthropic: result.raw };
       if (result.notice) assistant.notice = result.notice;
       if (!content && !calls.length && !assistant.notice) assistant.notice = 'The model returned an empty answer. Try again, or pick a different model.';
@@ -252,23 +277,55 @@ class ChatRunner {
         this.emit(chatId, 'message', { message });
       };
 
-      // Tools only run on a response that ended in order to call them. A reply
-      // cut off by the output limit (or declined) can hold half-written input.
-      const complete = target.type === 'anthropic' ? result.stopReason === 'tool_use' : result.stopReason !== 'length';
-      if (!complete) {
+      // Claude only: a reply that was declined or ended for any reason other
+      // than calling tools (or the output limit) runs nothing.
+      if (target.type === 'anthropic' && result.stopReason !== 'tool_use' && !cutOff) {
         for (const call of calls) pushResult(call, { text: 'Not run: the response ended before this tool call was complete.', isError: true, summary: `Not run: ${call.name}` });
-        assistant.notice = assistant.notice || 'The answer was cut off before the tool calls were complete, so nothing was run. Ask it to continue in smaller steps.';
+        assistant.notice = assistant.notice || 'The answer ended before its steps were complete, so nothing was run.';
         this.emit(chatId, 'message:update', { message: assistant });
         return;
       }
 
+      let ran = 0;
+      let lost = 0;
       for (const call of calls) {
         if (signal.aborted) { pushResult(call, { text: 'Stopped by the user before this ran.', isError: true, summary: `Stopped: ${call.name}` }); continue; }
+        if (call.incomplete) {
+          lost++;
+          const what = call.args && call.args.path ? ` ${call.args.path}` : '';
+          pushResult(call, {
+            text: `Not run: your reply reached its length limit in the middle of this step, so it arrived incomplete. Send this one step again by itself.${/^(write|edit)_file$/.test(call.name) ?' If the file is too long for one reply, create it with the first part and add the rest with edit_file in later replies.' : ''}`,
+            isError: true,
+            summary: `Cut off: ${call.name}${what}`,
+          });
+          continue;
+        }
         this.emit(chatId, 'status', { text: `${TOOL_LABELS[call.name] || 'Working'}…` });
         pushResult(call, await execute(call, ctx));
+        ran++;
       }
       chats.save(chat);
       if (signal.aborted) return;
+
+      if (lost) {
+        // The model is told which step was lost and tries it again on the next
+        // pass. Two cut-offs in a row with nothing completed means one step is
+        // simply too big for the limit, and repeating it would loop.
+        stalled = ran ? 0 : stalled + 1;
+        if (stalled >= 2) {
+          assistant.notice = target.type === 'local'
+            ? 'One step is too long for this model\'s answer limit, so I stopped. Raise the context size in Settings > Local models, pick a model with more room, or ask for the change in smaller pieces.'
+            : 'One step is too long for the answer limit, so I stopped. Raise "Longest answer" in Settings > Chat, or ask for the change in smaller pieces.';
+          this.emit(chatId, 'message:update', { message: assistant });
+          return;
+        }
+        assistant.notice = ran
+          ? `The answer reached its length limit. ${ran} ${ran === 1 ? 'step' : 'steps'} ran; the one that was cut off is being sent again.`
+          : 'The answer reached its length limit before its first step was complete. Trying again in smaller pieces.';
+        this.emit(chatId, 'message:update', { message: assistant });
+      } else {
+        stalled = 0;
+      }
     }
 
     if (agentMode) {
@@ -345,7 +402,15 @@ class ChatRunner {
     const budget = contextSize ? Math.max(600, contextSize - reserve - convert.estimateTokens(fullSystem)) : 90000;
     const fitted = convert.fitContext(history, budget);
     const messages = [{ role: 'system', content: fullSystem }, ...(toolMode === 'native' ? convert.toOpenAI(fitted) : convert.toText(fitted))];
-    if (contextSize && !(params.maxTokens > 0)) params.maxTokens = reserve;
+    if (contextSize && !(params.maxTokens > 0)) {
+      // A local answer may use all the room the conversation leaves free, not
+      // just the reserve: early in a chat that is most of the context window.
+      // (The engine stops by itself if the estimate is too generous.)
+      const used = convert.estimateTokens(JSON.stringify(messages));
+      params.maxTokens = Math.max(reserve, contextSize - used - 64);
+    }
+    // The app sends tool results; a model that starts writing one is inventing it.
+    if (toolMode === 'text') params.stop = ['<tool_response'];
     return openai.streamChat({
       baseUrl,
       apiKey: target.apiKey,

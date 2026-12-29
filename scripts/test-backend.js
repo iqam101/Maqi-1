@@ -71,12 +71,13 @@ function fakeServer(script) {
       for (let i = 0; i < text.length; i += 7) sendChunk({ content: text.slice(i, i + 7) });
       if (step.toolCalls) {
         step.toolCalls.forEach((call, index) => {
-          const args = JSON.stringify(call.args);
+          // rawArgs sends the argument text as given, e.g. JSON that stops half-way.
+          const args = typeof call.rawArgs === 'string' ? call.rawArgs : JSON.stringify(call.args);
           sendChunk({ tool_calls: [{ index, id: `call_${index}`, function: { name: call.name, arguments: args.slice(0, 5) } }] });
           sendChunk({ tool_calls: [{ index, function: { arguments: args.slice(5) } }] });
         });
       }
-      sendChunk({}, step.toolCalls ? 'tool_calls' : 'stop');
+      sendChunk({}, step.finish || (step.toolCalls ? 'tool_calls' : 'stop'));
       res.end('data: [DONE]\n\n');
     });
   });
@@ -303,6 +304,160 @@ async function runTurn(runner, events, payload) {
     assert.ok(fake.seen[2].messages[0].content.includes('<tool_call>'), 'text protocol should be explained in the system prompt');
     assert.ok(fake.seen[3].messages.some((m) => m.role === 'user' && m.content.includes('<tool_response')));
     assert.ok(!events.list.some((e) => e.type === 'delta' && /write_file/.test(e.text || '')), 'tool blocks must not be streamed to the screen');
+  });
+
+  await test('text tool parser: untagged JSON calls, invented results, blocks left open', () => {
+    const names = ['list_dir', 'read_file', 'write_file', 'edit_file'];
+    // What a small model often writes instead of the tagged form.
+    let p = textTools.parse('{"name": "list_dir", "arguments": {"path": "."}}', names);
+    assert.strictEqual(p.calls.length, 1);
+    assert.strictEqual(p.calls[0].name, 'list_dir');
+    assert.deepStrictEqual(p.calls[0].args, { path: '.' });
+    assert.strictEqual(p.clean, '');
+    p = textTools.parse('{"name": "list_dir", "arguments": {"path": "."}}\n{"name": "read_file", "arguments": {"path": "a.js"}}', names);
+    assert.deepStrictEqual(p.calls.map((c) => c.name), ['list_dir', 'read_file']);
+    p = textTools.parse('Let me look.\n```json\n{"name": "read_file", "arguments": {"path": "a.js"}}\n```', names);
+    assert.strictEqual(p.calls.length, 1);
+    assert.strictEqual(p.clean, 'Let me look.');
+    // Ordinary JSON in an answer is not a call.
+    assert.strictEqual(textTools.parse('{"name": "my-package", "version": "1.0.0"}', names).calls.length, 0);
+    assert.strictEqual(textTools.parse('```json\n{"name": "Ada", "age": 3}\n```', names).calls.length, 0);
+    assert.strictEqual(textTools.parse('{"name": "list_dir", "arguments": {"path": "."}}').calls.length, 0, 'needs the tool names to be given');
+
+    // A result the model made up is dropped, and never shown while streaming.
+    p = textTools.parse('<tool_response name="list_dir">\nsrc/\n</tool_response>\nThere are your files.', names);
+    assert.strictEqual(p.calls.length, 0);
+    assert.strictEqual(p.clean, '');
+    p = textTools.parse('<tool_call>\n{"name": "list_dir", "arguments": {"path": "."}}\n</tool_call>\n<tool_response>\nfake\n</tool_response>', names);
+    assert.strictEqual(p.calls.length, 1);
+    assert.strictEqual(textTools.splitStream('Checking. <tool_response name="x">made up').visible, 'Checking. ');
+
+    // Blocks whose end never arrived are marked.
+    p = textTools.parse('<write_file path="a.txt">\none\n</write_file>\n<write_file path="b.txt">\ntw', names);
+    assert.deepStrictEqual(p.calls.map((c) => Boolean(c.incomplete)), [false, true]);
+    p = textTools.parse('<edit_file path="a.js">\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nc\n=====', names);
+    assert.strictEqual(p.calls.length, 2);
+    assert.deepStrictEqual(p.calls[0].args, { path: 'a.js', old_text: 'a', new_text: 'b' });
+    assert.ok(!p.calls[0].incomplete && p.calls[1].incomplete);
+    p = textTools.parse('<tool_call>\n{"name": "read_file", "arguments": {"pa', names);
+    assert.ok(p.calls[0].incomplete);
+    assert.strictEqual(p.calls[0].name, 'read_file');
+  });
+
+  await test('cut-off reply (text tools): whole steps run, the lost one is sent again', async () => {
+    const root = makeProject();
+    const fake = await fakeServer([
+      {
+        finish: 'length',
+        text: 'Writing the files.\n<write_file path="one.txt">\nfirst\n</write_file>\n<write_file path="two.txt">\nsecond\n</write_file>\n'
+          + '<write_file path="one.txt">\nfirst\n</write_file>\n<write_file path="three.txt">\nthi',
+      },
+      { text: '<write_file path="three.txt">\nthird\n</write_file>' },
+      { text: 'All three files are written.' },
+    ]);
+    store.saveProvider({ id: 'cut1', name: 'Cut 1', baseUrl: fake.url, needsKey: false, models: ['m'], toolMode: 'text' });
+    const chat = chats.create({});
+    await runTurn(runner, events, { chatId: chat.id, text: 'Make three files', mode: 'agent', modelRef: { providerId: 'cut1', model: 'm' }, workspace: root });
+    fake.server.close();
+    const saved = chats.load(chat.id);
+    assert.strictEqual(fs.readFileSync(path.join(root, 'one.txt'), 'utf8'), 'first');
+    assert.strictEqual(fs.readFileSync(path.join(root, 'two.txt'), 'utf8'), 'second');
+    assert.strictEqual(fs.readFileSync(path.join(root, 'three.txt'), 'utf8'), 'third', 'the cut-off file must be written by the retry, not from the partial text');
+    const first = saved.messages[1];
+    assert.strictEqual(first.toolCalls.length, 3, 'the repeated block is dropped');
+    assert.ok(/2 steps ran/.test(first.notice), first.notice);
+    const results = saved.messages.filter((m) => m.role === 'tool');
+    assert.deepStrictEqual(results.slice(0, 3).map((m) => Boolean(m.isError)), [false, false, true]);
+    assert.strictEqual(results[2].summary, 'Cut off: write_file three.txt');
+    assert.strictEqual(fake.seen.length, 3, 'the turn carries on without the user asking');
+    assert.ok(fake.seen[1].messages.some((m) => m.role === 'user' && /length limit/.test(m.content)));
+    assert.deepStrictEqual(fake.seen[0].stop, ['<tool_response']);
+    assert.strictEqual(saved.messages[saved.messages.length - 2].content, 'All three files are written.');
+  });
+
+  await test('cut-off reply (native tools): whole calls run, the half-written one does not', async () => {
+    const root = makeProject();
+    const fake = await fakeServer([
+      {
+        finish: 'length',
+        toolCalls: [
+          { name: 'write_file', args: { path: 'a.txt', content: 'alpha' } },
+          { name: 'write_file', rawArgs: '{"path": "b.txt", "content": "bet' },
+        ],
+      },
+      { toolCalls: [{ name: 'write_file', args: { path: 'b.txt', content: 'beta' } }] },
+      { text: 'Done.' },
+    ]);
+    store.saveProvider({ id: 'cut2', name: 'Cut 2', baseUrl: fake.url, needsKey: false, models: ['m'] });
+    const chat = chats.create({});
+    await runTurn(runner, events, { chatId: chat.id, text: 'Make two files', mode: 'agent', modelRef: { providerId: 'cut2', model: 'm' }, workspace: root });
+    fake.server.close();
+    const saved = chats.load(chat.id);
+    assert.strictEqual(fs.readFileSync(path.join(root, 'a.txt'), 'utf8'), 'alpha');
+    assert.strictEqual(fs.readFileSync(path.join(root, 'b.txt'), 'utf8'), 'beta');
+    const results = saved.messages.filter((m) => m.role === 'tool');
+    assert.deepStrictEqual(results.map((m) => Boolean(m.isError)), [false, true, false]);
+    assert.ok(/1 step ran/.test(saved.messages[1].notice), saved.messages[1].notice);
+    // Every call the server made must get an answer on the next request.
+    const replay = fake.seen[1].messages;
+    assert.strictEqual(replay.filter((m) => m.role === 'tool').length, 2);
+    assert.strictEqual(replay.find((m) => m.role === 'assistant').tool_calls.length, 2);
+  });
+
+  await test('cut-off reply: gives up after two in a row that complete nothing', async () => {
+    const root = makeProject();
+    const big = { finish: 'length', text: '<write_file path="big.txt">\nnever finishes' };
+    const fake = await fakeServer([big, { ...big }]);
+    store.saveProvider({ id: 'cut3', name: 'Cut 3', baseUrl: fake.url, needsKey: false, models: ['m'], toolMode: 'text' });
+    const chat = chats.create({});
+    await runTurn(runner, events, { chatId: chat.id, text: 'Make a big file', mode: 'agent', modelRef: { providerId: 'cut3', model: 'm' }, workspace: root });
+    fake.server.close();
+    const saved = chats.load(chat.id);
+    assert.strictEqual(fake.seen.length, 2, 'no third attempt');
+    assert.ok(!fs.existsSync(path.join(root, 'big.txt')), 'a half-written file is never saved');
+    const assistants = saved.messages.filter((m) => m.role === 'assistant');
+    assert.ok(/too long for the answer limit/.test(assistants[assistants.length - 1].notice), assistants[assistants.length - 1].notice);
+    assert.ok(!saved.messages.some((m) => m.error), 'it stops with an explanation, not an error');
+  });
+
+  await test('untagged JSON tool call from a small model is run, not shown as text', async () => {
+    const root = makeProject();
+    const fake = await fakeServer([
+      { text: '{"name": "list_dir", "arguments": {"path": "."}}' },
+      { text: 'I can see README.md and the src folder.' },
+    ]);
+    store.saveProvider({ id: 'bare1', name: 'Bare 1', baseUrl: fake.url, needsKey: false, models: ['m'], toolMode: 'text' });
+    const chat = chats.create({});
+    await runTurn(runner, events, { chatId: chat.id, text: 'can you see the files', mode: 'agent', modelRef: { providerId: 'bare1', model: 'm' }, workspace: root });
+    fake.server.close();
+    const saved = chats.load(chat.id);
+    assert.strictEqual(saved.messages[1].content, '');
+    assert.strictEqual(saved.messages[1].toolCalls[0].name, 'list_dir');
+    assert.ok(/README\.md/.test(saved.messages[2].content));
+    assert.strictEqual(fake.seen.length, 2);
+  });
+
+  await test('a blank reply is tried once more before the user is told', async () => {
+    const fake = await fakeServer([{ text: '' }, { text: 'Here I am.' }, { text: '' }, { text: '' }]);
+    store.saveProvider({ id: 'blank1', name: 'Blank 1', baseUrl: fake.url, needsKey: false, models: ['m'] });
+    const chat = chats.create({});
+    await runTurn(runner, events, { chatId: chat.id, text: 'Hi', mode: 'chat', modelRef: { providerId: 'blank1', model: 'm' }, workspace: '' });
+    assert.strictEqual(chats.load(chat.id).messages[1].content, 'Here I am.');
+    assert.strictEqual(fake.seen.length, 2);
+    await runTurn(runner, events, { chatId: chat.id, text: 'Again', mode: 'chat', modelRef: { providerId: 'blank1', model: 'm' }, workspace: '' });
+    fake.server.close();
+    assert.strictEqual(fake.seen.length, 4, 'one retry, not more');
+    assert.ok(/empty answer/.test(chats.load(chat.id).messages[3].notice));
+  });
+
+  await test('a failed edit shows the model what the file really contains', async () => {
+    const root = makeProject();
+    const out = await execute({ id: 'x', name: 'edit_file', args: { path: 'README.md', old_text: '# Something else', new_text: '# New' } }, toolCtx(root));
+    assert.ok(out.isError);
+    assert.ok(out.text.includes('# Demo'), out.text);
+    fs.writeFileSync(path.join(root, 'big.txt'), 'line\n'.repeat(3000));
+    const big = await execute({ id: 'y', name: 'edit_file', args: { path: 'big.txt', old_text: 'missing', new_text: 'x' } }, toolCtx(root));
+    assert.ok(big.isError && big.text.length < 300, 'a long file is not pasted into the error');
   });
 
   await test('plain chat works and a provider error is shown, not thrown', async () => {

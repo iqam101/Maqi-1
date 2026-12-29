@@ -4,8 +4,8 @@
 // parse them. File writes use a tag form so the model never has to escape a
 // whole file as a JSON string (small models get that wrong constantly).
 
-const TOOL_TAG = /<(tool_call|write_file|edit_file)\b/;
-const TAG_NAMES = ['tool_call', 'write_file', 'edit_file', 'think'];
+const TOOL_TAG = /<(tool_call|write_file|edit_file|tool_response)\b/;
+const TAG_NAMES = ['tool_call', 'write_file', 'edit_file', 'tool_response', 'think'];
 
 function prompt(tools) {
   const simple = tools.filter((t) => !['write_file', 'edit_file'].includes(t.name)).map((t) => {
@@ -41,8 +41,9 @@ the new lines
 </edit_file>
 
 Rules:
-- After your tool blocks, stop writing and wait. The results come back in <tool_response> tags.
+- After your tool blocks, stop writing and wait. The results come back in <tool_response> tags. Never write a <tool_response> yourself.
 - Read a file before you edit it. SEARCH text must match the file exactly.
+- Write each file once. When files are long, send one file per reply.
 - When the work is finished, answer normally with no tool block.`;
 }
 
@@ -62,22 +63,66 @@ function parseJsonCall(body) {
     if (start < 0 || end <= start) return { error: true };
     try { json = JSON.parse(text.slice(start, end + 1)); } catch { return { error: true }; }
   }
-  if (!json || typeof json !== 'object') return { error: true };
+  const call = normalizeCall(json);
+  return call || { error: true };
+}
+
+function normalizeCall(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
   const name = json.name || json.tool || (json.function && json.function.name);
   let args = json.arguments ?? json.parameters ?? json.args ?? (json.function && json.function.arguments) ?? {};
   if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }
-  if (!name) return { error: true };
-  return { name: String(name), args: args && typeof args === 'object' ? args : {} };
+  if (!name || typeof name !== 'string') return null;
+  return { name, args: args && typeof args === 'object' ? args : {} };
+}
+
+/**
+ * Tool calls written without the <tool_call> tags: the whole reply is the
+ * JSON (one object, a list, or one object per line), or it sits in a fenced
+ * block. Only accepted when every call names a tool that exists, so ordinary
+ * JSON in an answer is never mistaken for a call.
+ */
+function bareCalls(text, names) {
+  const tryJson = (source) => {
+    let json;
+    try { json = JSON.parse(source); } catch { return null; }
+    const list = (Array.isArray(json) ? json : [json]).map(normalizeCall);
+    return list.length && list.every((c) => c && names.includes(c.name)) ? list : null;
+  };
+  const found = [];
+  const fenceRe = /```[\w+-]*[ \t]*\r?\n([\s\S]*?)```/g;
+  let m;
+  while ((m = fenceRe.exec(text))) {
+    const calls = tryJson(m[1].trim());
+    if (calls) calls.forEach((call, i) => found.push({ index: m.index + i / 1e6, call }));
+  }
+  if (found.length) return found;
+
+  const body = text.trim();
+  if (!/^[[{]/.test(body)) return found;
+  let calls = tryJson(body);
+  if (!calls) {
+    const each = body.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map(tryJson);
+    if (each.length && each.every(Boolean)) calls = each.flat();
+  }
+  (calls || []).forEach((call, i) => found.push({ index: i / 1e6, call }));
+  return found;
 }
 
 let counter = 0;
 const newId = () => `call_${Date.now().toString(36)}_${(counter++).toString(36)}`;
 
 /**
- * Pulls tool blocks out of model text.
- * @returns {{clean:string, calls:Array<{id,name,args,argsError?}>}}
+ * Pulls tool blocks out of model text. A block whose closing tag never
+ * arrived is marked `incomplete`; the caller decides what that means (it only
+ * matters when the reply was cut off by the output limit).
+ * @param {string} text
+ * @param {string[]} [names] known tool names; enables untagged JSON calls
+ * @returns {{clean:string, calls:Array<{id,name,args,argsError?,incomplete?}>}}
  */
-function parse(text) {
+function parse(text, names) {
+  // Anything from a <tool_response> on is the model inventing a result.
+  text = String(text || '').replace(/<tool_response\b[\s\S]*$/, '');
   const found = [];
   const add = (index, call) => found.push({ index, call: { id: newId(), ...call } });
   let m;
@@ -85,29 +130,42 @@ function parse(text) {
   const callRe = /<tool_call>([\s\S]*?)(?:<\/tool_call>|$)/g;
   while ((m = callRe.exec(text))) {
     const parsed = parseJsonCall(m[1]);
-    if (parsed.error) add(m.index, { name: 'invalid_call', args: {}, argsError: 'That tool_call block was not valid JSON.' });
+    const closed = m[0].endsWith('</tool_call>');
+    const named = /"name"\s*:\s*"([\w-]+)"/.exec(m[1]);
+    if (parsed.error) add(m.index, { name: !closed && named ? named[1] : 'invalid_call', args: {}, argsError: 'That tool_call block was not valid JSON.', ...(closed ? {} : { incomplete: true }) });
     else add(m.index, parsed);
     if (!m[0]) break;
   }
 
   const writeRe = /<write_file\s+path\s*=\s*["']([^"']+)["']\s*>\r?\n?([\s\S]*?)(?:\r?\n?<\/write_file>|$)/g;
   while ((m = writeRe.exec(text))) {
-    add(m.index, { name: 'write_file', args: { path: m[1].trim(), content: stripFence(m[2]) } });
+    const closed = m[0].endsWith('</write_file>');
+    add(m.index, { name: 'write_file', args: { path: m[1].trim(), content: stripFence(m[2]) }, ...(closed ? {} : { incomplete: true }) });
     if (!m[0]) break;
   }
 
   const editRe = /<edit_file\s+path\s*=\s*["']([^"']+)["']\s*>([\s\S]*?)(?:<\/edit_file>|$)/g;
   while ((m = editRe.exec(text))) {
     const file = m[1].trim();
+    const closed = m[0].endsWith('</edit_file>');
     const blockRe = /<{5,}\s*SEARCH\s*\r?\n([\s\S]*?)\r?\n?={5,}\s*\r?\n([\s\S]*?)\r?\n?>{5,}\s*REPLACE/g;
     let b;
     let any = false;
+    let end = 0;
     while ((b = blockRe.exec(m[2]))) {
       any = true;
+      end = b.index + b[0].length;
       add(m.index + b.index / 1e6, { name: 'edit_file', args: { path: file, old_text: b[1], new_text: b[2] } });
     }
-    if (!any) add(m.index, { name: 'edit_file', args: { path: file }, argsError: 'The edit_file block needs a <<<<<<< SEARCH / ======= / >>>>>>> REPLACE section.' });
+    const needs = 'The edit_file block needs a <<<<<<< SEARCH / ======= / >>>>>>> REPLACE section.';
+    if (!any) add(m.index, { name: 'edit_file', args: { path: file }, argsError: needs, ...(closed ? {} : { incomplete: true }) });
+    // Whole sections before the end still count; a section left open does not.
+    else if (!closed && /<{5,}\s*SEARCH/.test(m[2].slice(end))) add(m.index + 0.5, { name: 'edit_file', args: { path: file }, argsError: needs, incomplete: true });
     if (!m[0]) break;
+  }
+
+  if (!found.length && Array.isArray(names) && names.length) {
+    for (const item of bareCalls(text, names)) add(item.index, item.call);
   }
 
   if (!found.length) return { clean: text.trim(), calls: [] };

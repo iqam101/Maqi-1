@@ -122,6 +122,11 @@ function summarize(message) {
     else if (block.type === 'tool_use') toolCalls.push({ id: block.id, name: block.name, args: block.input && typeof block.input === 'object' ? block.input : {} });
     else if (block.type === 'fallback') notice = `Answered by ${block.to && block.to.model ? block.to.model : 'a fallback model'} after the selected model declined.`;
   }
+  // Blocks arrive in order, so when the output limit ends the reply only a
+  // tool call in last position can be half-written (and with eager input
+  // streaming its input may have been parsed from a truncated string).
+  const lastBlock = message.content[message.content.length - 1];
+  if (message.stop_reason === 'max_tokens' && lastBlock && lastBlock.type === 'tool_use' && toolCalls.length) toolCalls[toolCalls.length - 1].incomplete = true;
   if (message.stop_reason === 'refusal') {
     const why = message.stop_details && message.stop_details.explanation ? ` ${message.stop_details.explanation}` : '';
     notice = `Claude declined this request.${why}`;

@@ -183,7 +183,15 @@ async function editFile(args, ctx) {
   else if (count > 1) return { text: `old_text matches ${count} places in ${args.path}. Include more surrounding lines so it is unique, or set replace_all.`, isError: true, summary: `Could not edit ${args.path}` };
   else updated = looseReplace(content, oldText, newText);
 
-  if (updated === null) return { text: `old_text was not found in ${args.path}. Read the file again and copy the exact text.`, isError: true, summary: `Could not edit ${args.path}` };
+  if (updated === null) {
+    // A model that guessed at the file usually guesses again. Showing it the
+    // real text (when the file is short) lets the next attempt succeed.
+    const room = Math.min(6000, Math.floor(((ctx.limits && ctx.limits.readChars) || 4000) / 2));
+    const shown = content.length <= room
+      ? ` This is what ${args.path} contains now:\n\n${content}\n\nCopy the lines to change from it exactly, or replace the whole file with write_file.`
+      : ' Read the file with read_file and copy the exact text.';
+    return { text: `old_text was not found in ${args.path}.${shown}`, isError: true, summary: `Could not edit ${args.path}` };
+  }
   if (updated === content) return { text: 'The edit would not change anything.', isError: true, summary: `No change to ${args.path}` };
   if (!(await confirmEdit(ctx, 'edit', args.path))) return { text: 'The user declined this change.', isError: true, summary: `Declined: edit ${args.path}` };
   await ctx.checkpoint.capture(args.path);
