@@ -1,7 +1,7 @@
 {
   "name": "maqi-1",
   "productName": "Maqi 1",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Maqi 1 - a desktop AI coding assistant that runs models locally or online and works on your project folders.",
   "author": "Iqam101",
   "license": "MIT",

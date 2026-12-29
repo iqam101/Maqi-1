@@ -8,6 +8,7 @@ const path = require('path');
 const store = require('../../store');
 const chats = require('../chats');
 const ws = require('../workspace');
+const project = require('../project');
 const localModels = require('../localModels');
 const { Recorder } = require('../checkpoints');
 const openai = require('../providers/openaiCompat');
@@ -172,7 +173,8 @@ class ChatRunner {
     }
 
     const layout = agentMode ? await ws.overview(chat.workspace).catch(() => '') : '';
-    const system = prompts.build({ agentMode, workspace: chat.workspace, layout, custom: settings.chat.systemPrompt });
+    const about = agentMode ? await project.describe(chat.workspace).then((p) => p.text, () => '') : '';
+    const system = prompts.build({ agentMode, workspace: chat.workspace, layout, about, custom: settings.chat.systemPrompt });
     const limits = target.type === 'local'
       ? { readChars: Math.max(2500, Math.floor(contextSize * 1.1)), resultChars: Math.max(3000, Math.floor(contextSize * 1.3)) }
       : target.type === 'anthropic' ? { readChars: 120000, resultChars: 150000 } : { readChars: 40000, resultChars: 50000 };
@@ -427,4 +429,4 @@ class ChatRunner {
   }
 }
 
-module.exports = { ChatRunner };
+module.exports = { ChatRunner, friendly };

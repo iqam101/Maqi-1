@@ -442,7 +442,8 @@ export function mount(container) {
   on('settings', () => { if (!chat || !chat.messages.length) welcome(); });
   on('local', () => { if (!chat || !chat.messages.length) welcome(); });
   on('model', () => { if (!chat || !chat.messages.length) welcome(); });
-  on('mention', (rel) => insertText(`\`${rel}\` `));
+  // A file name, or { rel, from, to } when lines were selected in the Files view.
+  on('mention', (ref) => insertText(typeof ref === 'string' ? `\`${ref}\` ` : `\`${ref.rel}\` ${ref.from === ref.to ? `line ${ref.from}` : `lines ${ref.from}-${ref.to}`} `));
 
   renderAll();
   renderSide();

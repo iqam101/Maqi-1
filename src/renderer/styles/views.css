@@ -30,10 +30,26 @@
 .viewer-head { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 10px 0 16px; border-bottom: 1px solid var(--border); flex: none; }
 .viewer-head .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: .92em; user-select: text; }
 .viewer-body { flex: 1; min-height: 0; overflow: auto; background: var(--code-bg); }
-.code-view { display: flex; min-width: max-content; min-height: 100%; font-family: var(--font-mono); font-size: .92em; line-height: 1.55; }
+.code-view { position: relative; display: flex; min-width: max-content; min-height: 100%; font-family: var(--font-mono); font-size: .92em; line-height: 1.55; }
 .code-view pre { margin: 0; padding: 12px 0; font: inherit; tab-size: 2; }
-.code-view .gutter { padding-left: 14px; padding-right: 12px; text-align: right; color: var(--text-faint); border-right: 1px solid var(--border); position: sticky; left: 0; background: var(--code-bg); user-select: none; }
-.code-view .text { padding-left: 14px; padding-right: 24px; user-select: text; }
+.code-view .gutter { padding-left: 14px; padding-right: 12px; text-align: right; color: var(--text-faint); border-right: 1px solid var(--border); position: sticky; left: 0; z-index: 1; background: var(--code-bg); user-select: none; cursor: pointer; }
+.code-view .gutter:hover { color: var(--text-dim); }
+/* The text keeps its own height (not stretched to the pane), so one line's height can be measured from it. */
+.code-view .text { position: relative; align-self: flex-start; padding-left: 14px; padding-right: 24px; user-select: text; }
+/* The lines picked for "change this part". */
+.code-view .sel-band { position: absolute; left: 0; right: 0; background: var(--accent-soft); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 35%, transparent), inset 0 -1px 0 color-mix(in srgb, var(--accent) 35%, transparent); pointer-events: none; }
+
+.ask-bar { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--border); background: var(--bg-2); flex: none; }
+.ask-bar .input { flex: 1; min-width: 0; height: 30px; }
+.ask-bar .scope { flex: none; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.ask-bar .scope .x { display: grid; place-items: center; cursor: pointer; opacity: .7; }
+.ask-bar .scope .x:hover { opacity: 1; }
+.proposal-head { position: sticky; top: 0; left: 0; z-index: 2; display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 6px 16px; border-bottom: 1px solid var(--border); background: var(--bg-2); color: var(--text-dim); font-size: .92em; }
+.proposal-head > * { flex: none; white-space: nowrap; }
+.proposal-head .grow { flex: 1; }
+.proposal-head .faint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.proposal-head .plus { color: var(--accent); font-family: var(--font-mono); } .proposal-head .minus { color: var(--danger); font-family: var(--font-mono); }
+.proposal-live { margin: 0; padding: 12px 16px 24px; font-family: var(--font-mono); font-size: .92em; line-height: 1.55; tab-size: 2; white-space: pre; user-select: text; }
 .editor { display: block; width: 100%; height: 100%; padding: 12px 16px; border: 0; outline: none; resize: none; font-family: var(--font-mono); font-size: .92em; line-height: 1.55; tab-size: 2; white-space: pre; color: var(--text); background: var(--code-bg); user-select: text; }
 
 .side-section { padding: 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 9px; }

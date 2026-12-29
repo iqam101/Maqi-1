@@ -19,7 +19,8 @@ Windows may show a "Windows protected your PC" notice because the installer is n
 | **Run locally** | One click installs the llama.cpp engine (about 27 MB). Pick a model by purpose (coding, chat and writing, reasoning, fastest); the app shows which ones fit your PC, downloads them with progress, pause and resume, and runs them on the CPU. |
 | **More local sources** | Search Hugging Face for any GGUF model, paste a direct link, add a `.gguf` file you already have, or use models from a running Ollama (and pull new ones by name). |
 | **Run online** | Anthropic (Claude), OpenAI, Google Gemini, OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, LM Studio, Ollama, or any OpenAI-compatible server. Keys are encrypted with Windows and never leave the PC except to that provider. |
-| **Agent** | Connect a folder; the agent lists, reads, searches, edits, creates and deletes files inside it and can run commands (asking first by default). It can never touch anything outside the connected folder. |
+| **Agent** | Connect a folder; the agent lists, reads, searches, edits, creates and deletes files inside it and can run commands (asking first by default). It can never touch anything outside the connected folder. It is told which languages and frameworks the project uses and which tools are installed on the PC, changes only the part you asked about, and refuses to save a file with "rest of the code" in place of real lines. |
+| **Change this part** | On the Files screen, select lines (drag in the code, or on the line numbers), type what should change and press **Change**. The model rewrites only those lines, you see the difference, and **Apply** saves it. This needs no tool calling, so it works well with small local models. |
 | **Review, undo, commit** | Every edit is recorded. Review the diff, undo everything with one click, keep it, or commit it with git. |
 | **GitHub** | Clone a repository from a link or from your own list, edit it, then pull and push from the Files screen. Connect your account in Settings with a personal access token to use private repositories and push. |
 | **Files** | Browse the project, read files with syntax colouring, edit and save. |
@@ -36,7 +37,7 @@ On the **Models** screen, choose what you need it for. Rough guide:
 | 16 GB | Qwen2.5 Coder 7B, Llama 3.1 8B, DeepSeek R1 8B |
 | 4 GB or a very old PC | Qwen2.5 Coder 1.5B, Gemma 3 1B, Llama 3.2 1B |
 
-Small local models are slower and less capable than Claude or GPT. They work best with clear, specific requests ("in `index.html`, change the heading to ..."). For big jobs, use an online model and switch to a local one to keep going offline.
+Small local models are slower and less capable than Claude or GPT. They work best with clear, specific requests ("in `index.html`, change the heading to ..."), and best of all with **Change this part** on the Files screen, where they only have to rewrite the lines you selected. For big jobs, use an online model and switch to a local one to keep going offline.
 
 ## For developers
 
@@ -68,7 +69,8 @@ src/
       ollama.js            talks to a running Ollama
       downloader.js        resumable downloads with progress
       providers/           Anthropic (official SDK) and OpenAI-compatible APIs
-      agent/               tools, prompts, the agent loop
+      agent/               tools, prompts, the agent loop, "change this part" (quickEdit.js)
+      project.js           the project's languages, frameworks and installed tools
       checkpoints.js       records edits for review and undo
       git.js  github.js    git commands, GitHub account and repositories
       updater.js           checks GitHub releases and runs the installer

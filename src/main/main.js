@@ -8,6 +8,7 @@ const store = require('./store');
 const { DownloadManager } = require('./services/downloader');
 const { LlamaRuntime } = require('./services/llamaRuntime');
 const { ChatRunner } = require('./services/agent/runner');
+const { QuickEdit } = require('./services/agent/quickEdit');
 const { Updater } = require('./services/updater');
 const ipc = require('./ipc');
 
@@ -37,6 +38,7 @@ const send = (channel, payload) => {
 const downloads = new DownloadManager();
 const runtime = new LlamaRuntime(downloads);
 const runner = new ChatRunner({ runtime, emit: (chatId, type, data) => send('chat:event', { chatId, type, ...(data || {}) }) });
+const quick = new QuickEdit({ runtime, runner, emit: (id, type, data) => send('edit:event', { id, type, ...(data || {}) }) });
 const updater = new Updater({
   downloads,
   currentVersion: app.getVersion(),
@@ -120,7 +122,7 @@ if (!app.requestSingleInstanceLock() && !selfTestArg) {
   app.whenReady().then(() => {
     app.setAppUserModelId('com.iqam101.maqi1');
     serveApp();
-    ipc.register({ getWindow: () => mainWindow, downloads, runtime, runner, updater, send });
+    ipc.register({ getWindow: () => mainWindow, downloads, runtime, runner, quick, updater, send });
     createWindow();
     if (selfTestArg) require('./selftest').run(mainWindow, selfTestArg.slice('--selftest='.length));
   });
@@ -128,6 +130,7 @@ if (!app.requestSingleInstanceLock() && !selfTestArg) {
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', () => {
     runner.stopAll();
+    quick.stopAll();
     runtime.killNow();
     store.flush();
   });

@@ -14,7 +14,7 @@ export function fileRow(file, onClick) {
     file.removed ? h('span', { class: 'minus' }, `−${file.removed}`) : null);
 }
 
-function renderDiff(pane, diff) {
+export function renderDiff(pane, diff) {
   clear(pane);
   if (diff.binary) { pane.append(h('div', { class: 'diff-empty' }, 'Binary file: no text preview.')); return; }
   if (!diff.hunks.length) { pane.append(h('div', { class: 'diff-empty' }, 'No visible text changes.')); return; }

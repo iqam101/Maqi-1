@@ -10,6 +10,7 @@ const hardware = require('./services/hardware');
 const localModels = require('./services/localModels');
 const chats = require('./services/chats');
 const ws = require('./services/workspace');
+const project = require('./services/project');
 const checkpoints = require('./services/checkpoints');
 const git = require('./services/git');
 const openai = require('./services/providers/openaiCompat');
@@ -17,7 +18,7 @@ const anthropic = require('./services/providers/anthropic');
 const ollama = require('./services/ollama');
 const github = require('./services/github');
 
-function register({ getWindow, downloads, runtime, runner, updater, send }) {
+function register({ getWindow, downloads, runtime, runner, quick, updater, send }) {
   // Folders the user has connected. File calls are refused for anything else.
   const roots = new Set();
   const allow = (dir) => { if (dir) roots.add(path.resolve(dir)); };
@@ -195,6 +196,15 @@ function register({ getWindow, downloads, runtime, runner, updater, send }) {
     'ws.read': (dir, rel) => ws.readText(root(dir), rel),
     'ws.write': (dir, rel, content) => ws.writeText(root(dir), rel, String(content)),
     'ws.reveal': (dir, rel) => shell.showItemInFolder(ws.resolveInside(root(dir), rel || '.')),
+    'project.info': (dir) => project.describe(root(dir)),
+
+    // ---- "change this part" in the Files view -----------------------------------
+    'edit.propose': (input) => quick.propose({
+      id: String(input.id), root: root(input.dir), rel: String(input.rel),
+      startLine: input.startLine, endLine: input.endLine, instruction: input.instruction,
+    }),
+    'edit.stop': (id) => quick.stop(String(id)),
+    'edit.apply': (input) => quick.apply({ root: root(input.dir), rel: String(input.rel), base: input.base, content: input.content }),
 
     // ---- agent changes (review / undo / commit) ---------------------------------
     'changes.list': (dir) => checkpoints.listForWorkspace(root(dir)),

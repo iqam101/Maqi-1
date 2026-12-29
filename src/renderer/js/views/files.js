@@ -1,17 +1,21 @@
 // Files view: browse the connected project, read and edit files, review what
 // the agent changed, and commit with git.
 import { h, icon, clear, baseName, fmtBytes } from '../dom.js';
-import { state, call, on, emit } from '../state.js';
+import { state, call, on, emit, listen, selectedModel } from '../state.js';
 import { highlight } from '../markdown.js';
 import { toast, toastError, run, emptyState, confirm } from '../ui.js';
 import { createTree } from '../tree.js';
-import { fileRow, openReview, undoChange, keepChange, commitChange } from '../changes.js';
+import { fileRow, renderDiff, openReview, undoChange, keepChange, commitChange } from '../changes.js';
 import { connectFolder, openFolder, disconnectFolder, goto } from '../actions.js';
 import { openCloneDialog } from '../github.js';
+import { openModelPicker } from '../modelPicker.js';
 
 const els = {};
 let tree = null;
-let current = null; // { rel, content, editing }
+// The open file: { rel, content, editing, dirty, sel: {from,to}|null (selected lines),
+// ask (text in the change box), ai: null | {id, phase:'writing'|'ready', ...}, scroll }
+let current = null;
+let view = {};      // elements of the viewer as it is drawn right now
 let visible = false;
 
 const extOf = (rel) => (rel.includes('.') ? rel.split('.').pop().toLowerCase() : '');
@@ -19,8 +23,10 @@ const LANG = { js: 'js', mjs: 'js', cjs: 'js', ts: 'ts', tsx: 'ts', jsx: 'js', p
 
 // ---- file viewer ---------------------------------------------------------------------
 function showPlaceholder() {
+  stopWriting();
   current = null;
-  clear(els.viewer).append(emptyState('file', 'Pick a file', 'Choose a file on the left to read or edit it. Use the @ button on a file to mention it in the chat.'));
+  view = {};
+  clear(els.viewer).append(emptyState('file', 'Pick a file', 'Choose a file on the left to read or edit it. Select lines in it and tell Maqi what to change, or use the @ button to mention it in the chat.'));
 }
 
 async function openFile(rel) {
@@ -30,7 +36,8 @@ async function openFile(rel) {
   }
   try {
     const file = await call('ws.read', state.workspace, rel);
-    current = { rel, content: file.content, binary: file.binary, truncated: file.truncated, size: file.size, editing: false, dirty: false };
+    stopWriting();
+    current = { rel, content: file.content, binary: file.binary, truncated: file.truncated, size: file.size, editing: false, dirty: false, sel: null, ask: '', ai: null, scroll: 0 };
     renderViewer();
     if (tree) tree.setActive(rel);
   } catch (err) {
@@ -38,13 +45,176 @@ async function openFile(rel) {
   }
 }
 
+// ---- selecting lines -------------------------------------------------------------------
+const lineLabel = (sel) => (sel.from === sel.to ? `Line ${sel.from}` : `Lines ${sel.from}–${sel.to}`);
+
+/** Height of one code line and where the first one starts, measured from what is on screen. */
+function lineMetrics() {
+  const count = Math.max(1, current.content.split('\n').length);
+  const style = getComputedStyle(view.text);
+  const top = parseFloat(style.paddingTop) || 0;
+  let height = /px$/.test(style.lineHeight) ? parseFloat(style.lineHeight) : 0;
+  if (!height) {
+    // Fall back to measuring. A final line break adds a numbered line but no line of text.
+    const drawn = Math.max(1, current.content.endsWith('\n') ? count - 1 : count);
+    height = (view.text.getBoundingClientRect().height - top - (parseFloat(style.paddingBottom) || 0)) / drawn;
+  }
+  return { top, height, count };
+}
+
+/** The lines covered by the text the user has selected in the code, or null. */
+function selectedLines() {
+  const sel = window.getSelection();
+  if (!sel.rangeCount || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  if (!view.text.contains(range.startContainer) || !view.text.contains(range.endContainer)) return null;
+  const lead = document.createRange();
+  lead.selectNodeContents(view.text);
+  lead.setEnd(range.startContainer, range.startOffset);
+  const before = lead.toString();
+  const picked = range.toString();
+  if (!picked.trim()) return null;
+  const from = before.split('\n').length;
+  // A selection that ends at the start of a line does not include that line.
+  const to = from + picked.replace(/\n$/, '').split('\n').length - 1;
+  return { from, to };
+}
+
+function paintSelection() {
+  if (!view.band) return;
+  const sel = current.sel;
+  view.band.hidden = !sel;
+  if (sel) {
+    const m = lineMetrics();
+    view.band.style.top = `${m.top + (sel.from - 1) * m.height}px`;
+    view.band.style.height = `${(sel.to - sel.from + 1) * m.height}px`;
+  }
+  clear(view.scope);
+  view.scope.classList.toggle('accent', Boolean(sel));
+  if (sel) {
+    view.scope.append(lineLabel(sel), h('span', { class: 'x', title: 'Use the whole file instead', onclick: () => { window.getSelection().removeAllRanges(); setSelection(null); } }, icon('x', 12)));
+  } else {
+    view.scope.append('Whole file');
+  }
+  view.scope.title = sel ? 'Only these lines will be rewritten' : 'Select lines in the file to change just that part';
+  view.input.placeholder = sel ? `What should change in ${lineLabel(sel).toLowerCase()}?` : 'Select the lines to change, or say what should change in this file…';
+}
+
+function setSelection(sel) {
+  current.sel = sel;
+  paintSelection();
+}
+
+/** Click or drag on the line numbers to pick whole lines. */
+function gutterSelect(e) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  window.getSelection().removeAllRanges();
+  const m = lineMetrics();
+  const lineAt = (y) => Math.min(m.count, Math.max(1, Math.floor((y - view.text.getBoundingClientRect().top - m.top) / m.height) + 1));
+  const anchor = e.shiftKey && current.sel ? current.sel.from : lineAt(e.clientY);
+  const extend = (y) => { const line = lineAt(y); setSelection({ from: Math.min(anchor, line), to: Math.max(anchor, line) }); };
+  extend(e.clientY);
+  const move = (ev) => extend(ev.clientY);
+  const up = () => { document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up); };
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+}
+
+// ---- "change this part" with the selected model ---------------------------------------------
+function stopWriting() {
+  if (current && current.ai && current.ai.phase === 'writing') call('edit.stop', current.ai.id).catch(() => {});
+}
+
+async function askChange() {
+  const file = current;
+  const instruction = view.input.value.trim();
+  if (!instruction) { view.input.focus(); return; }
+  const model = selectedModel();
+  if (!model || model.missing) { toast('Choose a model first.'); openModelPicker(); return; }
+  const id = `edit_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  file.ask = instruction;
+  if (view.body && !file.ai) file.scroll = view.body.scrollTop;
+  file.ai = { id, phase: 'writing', status: 'Starting…', preview: '' };
+  renderViewer();
+  try {
+    const result = await call('edit.propose', { id, dir: state.workspace, rel: file.rel, startLine: file.sel ? file.sel.from : 0, endLine: file.sel ? file.sel.to : 0, instruction });
+    if (current !== file || !file.ai || file.ai.id !== id) return; // the user moved on
+    file.ai = { id, phase: 'ready', result };
+  } catch (err) {
+    if (current !== file || !file.ai || file.ai.id !== id) return;
+    file.ai = null;
+    if (err.message !== 'Stopped.') toastError(err);
+  }
+  renderViewer();
+}
+
+async function applyChange(button) {
+  const file = current;
+  const { result } = file.ai;
+  await run(button, async () => {
+    const summary = await call('edit.apply', { dir: state.workspace, rel: file.rel, base: result.base, content: result.content });
+    const fresh = await call('ws.read', state.workspace, file.rel);
+    Object.assign(file, { content: fresh.content, size: fresh.size, ai: null, sel: null, ask: '' });
+    toast(summary ? 'Changed. You can review or undo it under "Changes by Maqi".' : 'Nothing needed to change.', 'ok');
+    if (current === file) renderViewer();
+    emit('changes-updated', summary);
+  });
+}
+
+function onEditEvent(e) {
+  if (!current || !current.ai || current.ai.id !== e.id || current.ai.phase !== 'writing') return;
+  if (e.type === 'status') { current.ai.status = e.text; if (view.status) view.status.textContent = e.text; }
+  if (e.type === 'progress') {
+    current.ai.preview = e.text;
+    if (view.live) {
+      const stick = view.body.scrollHeight - view.body.scrollTop - view.body.clientHeight < 80;
+      view.live.textContent = e.text;
+      if (stick) view.body.scrollTop = view.body.scrollHeight;
+    }
+  }
+}
+
+function askBar(file) {
+  const busy = Boolean(file.ai && file.ai.phase === 'writing');
+  view.scope = h('span', { class: 'chip scope' });
+  view.input = h('input', { class: 'input', value: file.ask || '', disabled: busy });
+  const go = h('button', { class: 'btn small primary', disabled: busy, title: 'Rewrite the selected lines with the model chosen at the top', onclick: askChange }, icon('spark', 14), file.ai ? 'Try again' : 'Change');
+  view.input.addEventListener('input', () => { file.ask = view.input.value; });
+  view.input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); askChange(); } });
+  return h('div', { class: 'ask-bar' }, view.scope, view.input, go);
+}
+
 function renderViewer() {
   const file = current;
+  view = {};
   const head = h('div', { class: 'viewer-head' }, h('span', { class: 'path' }, file.rel), h('span', { class: 'faint small' }, fmtBytes(file.size)));
   const body = h('div', { class: 'viewer-body' });
+  view.body = body;
+  let bar = null;
 
   if (file.binary) {
     body.append(emptyState('file', 'Binary file', 'This file is not text, so it cannot be shown here.'));
+  } else if (file.ai && file.ai.phase === 'writing') {
+    view.status = h('span', null, file.ai.status);
+    view.live = h('pre', { class: 'proposal-live' }, file.ai.preview);
+    body.append(h('div', { class: 'proposal-head' }, h('span', { class: 'spinner' }), view.status, h('span', { class: 'grow' }), h('span', { class: 'faint' }, file.sel ? lineLabel(file.sel) : 'Whole file')), view.live);
+    head.append(h('button', { class: 'btn small', onclick: () => call('edit.stop', file.ai.id).catch(toastError) }, icon('stop', 14), 'Stop'));
+    bar = askBar(file);
+  } else if (file.ai) {
+    const { result } = file.ai;
+    const where = result.whole ? 'the whole file' : lineLabel(result).toLowerCase();
+    const pane = h('div', { class: 'proposal-diff' });
+    if (result.unchanged) pane.append(h('div', { class: 'diff-empty' }, 'The model returned the same code, so there is nothing to apply. Try describing the change in a different way.'));
+    else renderDiff(pane, { ...result.diff, binary: false });
+    body.append(h('div', { class: 'proposal-head' },
+      icon('spark', 14), h('span', null, `Suggested change to ${where}`),
+      result.unchanged ? null : h('span', { class: 'plus' }, `+${result.diff.added}`),
+      result.unchanged ? null : h('span', { class: 'minus' }, `−${result.diff.removed}`),
+      h('span', { class: 'grow' }), h('span', { class: 'faint' }, `Not saved yet · ${result.model}`)), pane);
+    const apply = h('button', { class: 'btn small primary', disabled: result.unchanged, onclick: () => applyChange(apply) }, icon('check', 14), 'Apply');
+    head.append(h('button', { class: 'btn small', onclick: () => { file.ai = null; renderViewer(); } }, 'Discard'), apply);
+    bar = askBar(file);
   } else if (file.editing) {
     const area = h('textarea', { class: 'editor', spellcheck: false, value: file.content });
     area.addEventListener('input', () => { file.dirty = true; });
@@ -66,16 +236,38 @@ function renderViewer() {
     setTimeout(() => area.focus(), 0);
   } else {
     const lines = file.content.split('\n');
-    const numbers = h('pre', { class: 'gutter' }, lines.map((_, i) => i + 1).join('\n'));
+    const numbers = h('pre', { class: 'gutter', title: 'Click or drag to select lines', onmousedown: gutterSelect }, lines.map((_, i) => i + 1).join('\n'));
     const text = h('pre', { class: 'text' });
     text.innerHTML = highlight(file.content, LANG[extOf(file.rel)] || '');
-    body.append(h('div', { class: 'code-view' }, numbers, text));
+    view.text = text;
+    view.band = h('div', { class: 'sel-band', hidden: true });
+    const code = h('div', { class: 'code-view' }, view.band, numbers, text);
+    // Selecting text picks its lines; a plain click in the code lets go of them.
+    text.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      const up = () => {
+        document.removeEventListener('mouseup', up);
+        setTimeout(() => { if (current === file && view.text === text) setSelection(selectedLines()); }, 0);
+      };
+      document.addEventListener('mouseup', up);
+    });
+    body.append(code);
     head.append(
-      h('button', { class: 'btn small ghost', title: 'Mention this file in the chat', onclick: () => { emit('mention', file.rel); goto('chat'); } }, icon('at', 14), 'Ask Maqi'),
+      h('button', { class: 'btn small ghost', title: 'Mention this file (and the selected lines) in the chat', onclick: () => { emit('mention', file.sel ? { rel: file.rel, from: file.sel.from, to: file.sel.to } : file.rel); goto('chat'); } }, icon('at', 14), 'Ask Maqi'),
       h('button', { class: 'btn small ghost', title: 'Show in File Explorer', onclick: () => call('ws.reveal', state.workspace, file.rel).catch(toastError) }, icon('external', 14)),
-      file.truncated ? h('span', { class: 'chip warn' }, 'Too large to edit') : h('button', { class: 'btn small', onclick: () => { file.editing = true; renderViewer(); } }, icon('edit', 14), 'Edit'));
+      file.truncated ? h('span', { class: 'chip warn' }, 'Too large to edit') : h('button', { class: 'btn small', title: 'Type in the file yourself', onclick: () => { file.editing = true; renderViewer(); } }, icon('edit', 14), 'Edit'));
+    if (!file.truncated) bar = askBar(file);
   }
-  clear(els.viewer).append(head, body);
+  clear(els.viewer).append(...[head, body, bar].filter(Boolean));
+  if (view.band) {
+    paintSelection();
+    body.scrollTop = file.scroll || 0;
+  } else if (view.scope) {
+    // A change is being written or reviewed: the scope is fixed until it is applied or discarded.
+    view.scope.classList.toggle('accent', Boolean(file.sel));
+    view.scope.append(file.sel ? lineLabel(file.sel) : 'Whole file');
+    view.input.placeholder = 'Say it another way to try again…';
+  }
 }
 
 // ---- right side: agent changes + git ---------------------------------------------------
@@ -84,8 +276,19 @@ async function refreshSide() {
   const root = state.workspace;
   let changes = [];
   let git = { available: false, isRepo: false, changes: [] };
-  try { [changes, git] = await Promise.all([call('changes.list', root), call('git.info', root)]); } catch (err) { /* shown below as empty */ }
+  let about = null;
+  try { [changes, git, about] = await Promise.all([call('changes.list', root), call('git.info', root), call('project.info', root).catch(() => null)]); } catch (err) { /* shown below as empty */ }
   if (root !== state.workspace) return;
+
+  // What the project is written in. The agent is told the same, so it keeps to it.
+  const aboutSection = h('div', { class: 'side-section' }, h('h4', null, 'Project'));
+  if (about && about.languages.length) {
+    aboutSection.append(h('div', { class: 'row wrap', style: { gap: '5px' } }, about.languages.map((l) => h('span', { class: 'chip', title: `${l.files} file${l.files === 1 ? '' : 's'}` }, l.name))));
+    if (about.frameworks.length) aboutSection.append(h('p', { class: 'muted small' }, `Built with ${about.frameworks.join(', ')}.`));
+    aboutSection.append(h('p', { class: 'faint small' }, 'Maqi keeps to these when it changes your code.'));
+  } else {
+    aboutSection.append(h('p', { class: 'muted small' }, 'No code files here yet.'));
+  }
 
   const pending = changes.filter((c) => c.state === 'pending');
   const changeSection = h('div', { class: 'side-section' }, h('h4', null, 'Changes by Maqi', h('span', { class: 'grow' }), pending.length ? h('span', { class: 'chip accent' }, pending.length) : null));
@@ -128,7 +331,7 @@ async function refreshSide() {
   } else if (git.isRepo) {
     gitSection.append(h('p', { class: 'faint small' }, 'No remote yet. Create an empty repository on GitHub, then run "git remote add origin <link>" in a terminal to be able to push.'));
   }
-  clear(els.side).append(changeSection, gitSection);
+  clear(els.side).append(changeSection, gitSection, aboutSection);
 }
 
 // ---- layout ----------------------------------------------------------------------------
@@ -175,13 +378,14 @@ export function mount(container) {
     if (tree) tree.refresh();
     refreshSide();
     // Reload the open file if it was just rewritten (by the agent or an undo).
-    if (!current || current.editing || !visible) return;
+    if (!current || current.editing || current.ai || !visible) return;
     call('ws.read', state.workspace, current.rel)
       .then((file) => { if (current && file.content !== current.content) { Object.assign(current, { content: file.content, size: file.size }); renderViewer(); } })
       .catch(() => showPlaceholder());
   };
   on('files-changed', filesChanged);
   on('changes-updated', filesChanged);
+  listen('edit:event', onEditEvent);
   render();
 }
 

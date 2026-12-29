@@ -39,8 +39,8 @@ const TOOLS = [
   },
   {
     name: 'edit_file',
-    description: 'Change part of an existing file by replacing an exact piece of text. Read the file first so old_text matches exactly.',
-    parameters: schema({ path: str('File path relative to the project root.'), old_text: str('Exact text currently in the file, with enough surrounding lines to be unique.'), new_text: str('Text to put in its place.'), replace_all: bool('Replace every occurrence instead of exactly one. Optional.') }, ['path', 'old_text', 'new_text']),
+    description: 'Change one part of an existing file: give the lines to find and the lines to put in their place. Every other line of the file stays as it is. Read the file first so old_text is copied from it.',
+    parameters: schema({ path: str('File path relative to the project root.'), old_text: str('The lines currently in the file that should change, with enough surrounding lines to be unique.'), new_text: str('The lines to put in their place, written out in full.'), replace_all: bool('Replace every occurrence instead of exactly one. Optional.') }, ['path', 'old_text', 'new_text']),
     mutates: true,
   },
   {
@@ -133,9 +133,40 @@ async function confirmEdit(ctx, action, path) {
   return ctx.approveEdit({ action, path });
 }
 
+/**
+ * A line such as "// ... rest of the code" that stands in for lines the model
+ * did not write out. Saving it would silently delete the real code.
+ * Returns the offending line, or ''.
+ */
+function placeholderLine(text, existing = '') {
+  for (const raw of String(text).split('\n')) {
+    const line = raw.trim();
+    if (!line || line.length > 100) continue;
+    const body = line.replace(/^(\/\/+|#+|\/\*+|<!--|--|\{\/\*|\*)\s*/, '').replace(/\s*(\*\/\}?|-->)$/, '').trim();
+    if (body === line) continue; // not a comment
+    const dots = /\.{3}|…/.test(body);
+    const standsIn = (dots && /\b(rest|remaining|remainder|existing|unchanged|previous|same as|other)\b/i.test(body) && /\b(code|file|content|styles?|rules?|functions?|methods?|html|css|script|here|unchanged|before|above|below|remains?|omitted|goes)\b/i.test(body))
+      || /^(the )?(rest|remainder) of (the |your )?(code|file|content|styles?|functions?|page|script|html|css)\b/i.test(body)
+      || /^(existing|previous|unchanged|other|remaining) (code|content|styles?|functions?|methods?|rules?)\b.*(here|unchanged|remains?|\.{3}|…)/i.test(body);
+    if (standsIn && !existing.includes(line)) return line;
+  }
+  return '';
+}
+
 async function writeFile(args, ctx) {
   ws.resolveInside(ctx.root, args.path);
   const existed = await ws.exists(ctx.root, args.path);
+  if (existed) {
+    const current = await ws.readText(ctx.root, args.path).catch(() => null);
+    const stub = current && !current.binary ? placeholderLine(args.content, current.content) : '';
+    if (stub) {
+      return {
+        text: `Not written: the content has a placeholder ("${stub}") where real lines should be, so saving it would delete code from ${args.path}. To change part of the file, use edit_file with only the lines that change. To replace the file, send every line of it.`,
+        isError: true,
+        summary: `Not written: ${args.path} (placeholder instead of code)`,
+      };
+    }
+  }
   if (!(await confirmEdit(ctx, existed ? 'overwrite' : 'create', args.path))) return { text: 'The user declined this change.', isError: true, summary: `Declined: write ${args.path}` };
   await ctx.checkpoint.capture(args.path);
   await ws.writeText(ctx.root, args.path, args.content);
@@ -144,26 +175,75 @@ async function writeFile(args, ctx) {
   return { text: `${existed ? 'Replaced' : 'Created'} ${args.path} (${lines} lines).`, summary: `${existed ? 'Rewrote' : 'Created'} ${args.path} (${lines} lines)` };
 }
 
-/** Finds old text even when only indentation or trailing spaces differ. */
+const squash = (line) => line.replace(/\s+/g, '');
+
+/**
+ * Finds the one place in a file that `oldText` means when it is not there
+ * letter for letter. Models often get the spacing wrong, or one line of a
+ * longer block. Each step is looser than the last, and a step that finds two
+ * places stops the search: a guess between them could edit the wrong section.
+ * @returns {{from:number, to:number}|null} line range, `to` exclusive
+ */
+function locate(fileLines, oldText) {
+  const want = oldText.split('\n');
+  while (want.length && !want[want.length - 1].trim()) want.pop();
+  while (want.length && !want[0].trim()) want.shift();
+  if (!want.length) return null;
+
+  // 1. The same lines, indentation and trailing spaces aside.
+  const trimmed = want.map((l) => l.trim());
+  let hits = [];
+  for (let i = 0; i + trimmed.length <= fileLines.length; i++) {
+    let ok = true;
+    for (let j = 0; j < trimmed.length; j++) if (fileLines[i + j].trim() !== trimmed[j]) { ok = false; break; }
+    if (ok) hits.push(i);
+  }
+  if (hits.length === 1) return { from: hits[0], to: hits[0] + trimmed.length };
+  if (hits.length > 1) return null;
+
+  // 2. The same code, spacing inside lines and blank lines aside.
+  const wanted = want.map(squash).filter(Boolean);
+  const code = [];
+  fileLines.forEach((line, i) => { const s = squash(line); if (s) code.push({ s, i }); });
+  hits = [];
+  for (let i = 0; i + wanted.length <= code.length; i++) {
+    let ok = true;
+    for (let j = 0; j < wanted.length; j++) if (code[i + j].s !== wanted[j]) { ok = false; break; }
+    if (ok) hits.push(i);
+  }
+  if (hits.length === 1) return { from: code[hits[0]].i, to: code[hits[0] + wanted.length - 1].i + 1 };
+  if (hits.length > 1) return null;
+
+  // 3. A block whose first and last lines are right, and at least half of the lines between.
+  if (wanted.length < 3 || wanted[0].length < 6) return null;
+  const first = wanted[0];
+  const last = wanted[wanted.length - 1];
+  const middle = wanted.slice(1, -1);
+  const shortest = Math.max(3, Math.ceil(wanted.length * 0.7));
+  const longest = Math.floor(wanted.length * 1.3) + 1;
+  const blocks = [];
+  for (let i = 0; i < code.length; i++) {
+    if (code[i].s !== first) continue;
+    for (let j = i + shortest - 1; j < code.length && j <= i + longest - 1; j++) {
+      if (code[j].s !== last) continue;
+      const inside = new Set(code.slice(i + 1, j).map((c) => c.s));
+      const same = middle.filter((s) => inside.has(s)).length;
+      if (same * 2 >= middle.length) blocks.push({ from: code[i].i, to: code[j].i + 1 });
+    }
+  }
+  return blocks.length === 1 ? blocks[0] : null;
+}
+
+/** Puts `newText` in place of the located lines, indented like the lines it replaces. */
 function looseReplace(content, oldText, newText) {
   const fileLines = content.split('\n');
-  const want = oldText.split('\n').map((l) => l.trim());
-  while (want.length && want[want.length - 1] === '') want.pop();
-  while (want.length && want[0] === '') want.shift();
-  if (!want.length) return null;
-  const matches = [];
-  for (let i = 0; i + want.length <= fileLines.length; i++) {
-    let ok = true;
-    for (let j = 0; j < want.length; j++) if (fileLines[i + j].trim() !== want[j]) { ok = false; break; }
-    if (ok) matches.push(i);
-  }
-  if (matches.length !== 1) return null;
-  const at = matches[0];
-  const indent = /^\s*/.exec(fileLines[at])[0];
-  const fresh = newText.replace(/^\n+|\n+$/g, '').split('\n');
+  const at = locate(fileLines, oldText);
+  if (!at) return null;
+  const indent = /^\s*/.exec(fileLines[at.from])[0];
+  const fresh = newText.trim() ? newText.replace(/^\n+|\n+$/g, '').split('\n') : [];
   const freshIndent = /^\s*/.exec(fresh.find((l) => l.trim()) || '')[0];
   const adjusted = fresh.map((l) => (l.trim() ? indent + (l.startsWith(freshIndent) ? l.slice(freshIndent.length) : l.trimStart()) : l));
-  fileLines.splice(at, want.length, ...adjusted);
+  fileLines.splice(at.from, at.to - at.from, ...adjusted);
   return fileLines.join('\n');
 }
 
@@ -176,6 +256,8 @@ async function editFile(args, ctx) {
   const oldText = String(args.old_text).replace(/\r\n/g, '\n');
   const newText = String(args.new_text).replace(/\r\n/g, '\n');
   if (!oldText) return { text: 'old_text is empty. To create or replace a whole file use write_file.', isError: true, summary: `Could not edit ${args.path}` };
+  const stub = placeholderLine(newText, content);
+  if (stub) return { text: `Not edited: new_text has a placeholder ("${stub}") where real lines should be. Send only the lines that change, written out in full.`, isError: true, summary: `Not edited: ${args.path} (placeholder instead of code)` };
 
   let updated = null;
   const count = content.split(oldText).length - 1;
@@ -260,4 +342,4 @@ async function execute(call, ctx) {
   }
 }
 
-module.exports = { TOOLS, execute, validate };
+module.exports = { TOOLS, execute, validate, placeholderLine };

@@ -23,6 +23,8 @@ const checkpoints = require('../src/main/services/checkpoints');
 const chats = require('../src/main/services/chats');
 const ws = require('../src/main/services/workspace');
 const { ChatRunner } = require('../src/main/services/agent/runner');
+const { QuickEdit } = require('../src/main/services/agent/quickEdit');
+const project = require('../src/main/services/project');
 const { isNewer } = require('../src/main/services/updater');
 const localModels = require('../src/main/services/localModels');
 const github = require('../src/main/services/github');
@@ -458,6 +460,121 @@ async function runTurn(runner, events, payload) {
     fs.writeFileSync(path.join(root, 'big.txt'), 'line\n'.repeat(3000));
     const big = await execute({ id: 'y', name: 'edit_file', args: { path: 'big.txt', old_text: 'missing', new_text: 'x' } }, toolCtx(root));
     assert.ok(big.isError && big.text.length < 300, 'a long file is not pasted into the error');
+  });
+
+  await test('edit_file finds the section when spacing, blank lines or one line are off', async () => {
+    const root = makeProject();
+    const file = path.join(root, 'page.css');
+    const css = ['.card {', '  color: red;', '', '  padding: 4px;', '  margin: 0;', '}', '', '.title {', '  color: red;', '  font-size: 2em;', '}', ''].join('\n');
+    fs.writeFileSync(file, css);
+    const ctx = toolCtx(root);
+    // Different spacing inside the lines and no blank line: still one clear place.
+    const spaced = await execute({ id: '1', name: 'edit_file', args: { path: 'page.css', old_text: '.card{\n color:red;\n padding:4px;', new_text: '.card {\n  color: blue;\n  padding: 4px;' } }, ctx);
+    assert.ok(!spaced.isError, spaced.text);
+    assert.ok(fs.readFileSync(file, 'utf8').startsWith('.card {\n  color: blue;\n  padding: 4px;\n  margin: 0;\n}'), fs.readFileSync(file, 'utf8'));
+    assert.ok(fs.readFileSync(file, 'utf8').includes('.title {\n  color: red;'), 'the other rule is untouched');
+    // One line in the middle remembered wrongly: first and last lines pin the block down.
+    const anchored = await execute({ id: '2', name: 'edit_file', args: { path: 'page.css', old_text: '.title {\n  color: green;\n  font-size: 2em;\n}', new_text: '.title {\n  color: black;\n  font-size: 3em;\n}' } }, ctx);
+    assert.ok(!anchored.isError, anchored.text);
+    assert.ok(fs.readFileSync(file, 'utf8').includes('.title {\n  color: black;\n  font-size: 3em;\n}'));
+    // Text that could mean two places is refused instead of guessed.
+    fs.writeFileSync(file, 'a {\n  color: red;\n}\nb {\n  color:  red;\n}\n');
+    const twice = await execute({ id: '3', name: 'edit_file', args: { path: 'page.css', old_text: 'color:red;', new_text: 'color: blue;' } }, ctx);
+    assert.ok(twice.isError, 'two candidate places must not be edited');
+    assert.ok(fs.readFileSync(file, 'utf8').includes('a {\n  color: red;'));
+  });
+
+  await test('a rewrite that swaps code for "rest of the code" is refused', async () => {
+    const root = makeProject();
+    const ctx = toolCtx(root);
+    const before = fs.readFileSync(path.join(root, 'src', 'app.js'), 'utf8');
+    const cut = await execute({ id: '1', name: 'write_file', args: { path: 'src/app.js', content: 'function greet() {\n  return "hi";\n}\n// ... rest of the code remains unchanged\n' } }, ctx);
+    assert.ok(cut.isError && /placeholder/.test(cut.text), cut.text);
+    assert.strictEqual(fs.readFileSync(path.join(root, 'src', 'app.js'), 'utf8'), before, 'the file must be left alone');
+    const edit = await execute({ id: '2', name: 'edit_file', args: { path: 'src/app.js', old_text: 'return "hello";', new_text: 'return "hi";\n  /* ... existing code ... */' } }, ctx);
+    assert.ok(edit.isError && /placeholder/.test(edit.text), edit.text);
+    // A new file, and ordinary comments, are not affected.
+    const fresh = await execute({ id: '3', name: 'write_file', args: { path: 'notes.js', content: '// ... rest of the code goes here\n' } }, ctx);
+    assert.ok(!fresh.isError, fresh.text);
+    const normal = await execute({ id: '4', name: 'write_file', args: { path: 'src/app.js', content: '// Says hello to the rest of the team.\nfunction greet() {\n  return "hi";\n}\nmodule.exports = greet;\n' } }, ctx);
+    assert.ok(!normal.isError, normal.text);
+  });
+
+  await test('the agent is told the project\'s languages and what is installed', async () => {
+    const root = makeProject();
+    fs.writeFileSync(path.join(root, 'index.html'), '<h1>Hi</h1>\n');
+    fs.writeFileSync(path.join(root, 'style.css'), 'h1 { color: red; }\n');
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ dependencies: { react: '^19.0.0' }, devDependencies: { vite: '^7.0.0' }, scripts: { dev: 'vite', build: 'vite build' } }));
+    fs.mkdirSync(path.join(root, 'node_modules', 'left-pad'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'node_modules', 'left-pad', 'index.py'), 'x = 1\n');
+    const about = await project.describe(root, { fresh: true });
+    assert.deepStrictEqual(about.languages.map((l) => l.name).sort(), ['CSS', 'HTML', 'JavaScript']);
+    assert.deepStrictEqual(about.frameworks, ['React', 'Vite']);
+    assert.ok(about.text.includes('Scripts in package.json: dev, build'));
+    assert.ok(about.commands.includes('node'), 'node runs these tests, so it is on the PATH');
+    assert.strictEqual(project.languageOf('src/app.tsx'), 'TypeScript');
+
+    const fake = await fakeServer([{ text: 'Nothing to do.' }]);
+    store.saveProvider({ id: 'fakeabout', name: 'Fake', baseUrl: fake.url, needsKey: false, models: ['m'] });
+    const chat = chats.create({});
+    await runTurn(runner, events, { chatId: chat.id, text: 'hello', mode: 'agent', modelRef: { providerId: 'fakeabout', model: 'm' }, workspace: root });
+    fake.server.close();
+    const system = fake.seen[0].messages[0].content;
+    assert.ok(/Languages: .*JavaScript/.test(system) && system.includes('Built with: React, Vite'), system);
+    assert.ok(system.includes('Change only the part the request is about'));
+  });
+
+  await test('change this part: only the chosen lines are rewritten, then undo restores them', async () => {
+    const root = makeProject();
+    const file = path.join(root, 'src', 'menu.js');
+    const original = 'const items = [];\r\n\r\nfunction add(name) {\r\n    items.push(name);\r\n    return items.length;\r\n}\r\n\r\nmodule.exports = { add };\r\n';
+    fs.writeFileSync(file, original);
+    // The model answers flush left, as small models tend to; the indentation is put back.
+    const fake = await fakeServer([{ text: 'Here you go:\n```js\nitems.push(name.trim());\nreturn items.length;\n```\nDone.' }]);
+    store.saveProvider({ id: 'fakeedit', name: 'Fake', baseUrl: fake.url, needsKey: false, models: ['m'] });
+    store.set('selected', { providerId: 'fakeedit', model: 'm' });
+    const seen = [];
+    const quick = new QuickEdit({ runtime, runner, emit: (id, type, data) => seen.push({ id, type, ...data }) });
+    const proposal = await quick.propose({ id: 'e1', root, rel: 'src/menu.js', startLine: 4, endLine: 5, instruction: 'trim the name' });
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), original, 'proposing writes nothing');
+    assert.strictEqual(proposal.content, original.replace('items.push(name);', 'items.push(name.trim());'));
+    assert.strictEqual(proposal.diff.added, 1);
+    assert.strictEqual(proposal.diff.removed, 1);
+    const asked = fake.seen[0].messages[1].content;
+    assert.ok(asked.includes('File: src/menu.js (JavaScript)') && asked.includes('lines 4-5') && asked.includes('Instruction: trim the name'), asked);
+    assert.ok(asked.includes('function add(name) {') && asked.includes('module.exports'), 'nearby lines are given as context');
+    assert.ok(seen.some((e) => e.type === 'status'));
+
+    const summary = await quick.apply({ root, rel: 'src/menu.js', base: proposal.base, content: proposal.content });
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), proposal.content);
+    assert.strictEqual(summary.files[0].path, 'src/menu.js');
+    assert.ok((await checkpoints.listForWorkspace(root)).some((c) => c.id === summary.id && c.state === 'pending'));
+    await assert.rejects(quick.apply({ root, rel: 'src/menu.js', base: proposal.base, content: 'x' }), /was changed after/);
+    await checkpoints.undo(summary.id);
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), original);
+    fake.server.close();
+  });
+
+  await test('change this part: whole file, and answers that cannot be used change nothing', async () => {
+    const root = makeProject();
+    const fake = await fakeServer([
+      { text: '```md\n# Demo project\n```' },
+      { text: '```js\nfunction greet() {\n  return "this never en', finish: 'length' },
+      { text: '```js\n// ... rest of the code unchanged\n```' },
+      { text: '   ' },
+    ]);
+    store.saveProvider({ id: 'fakeedit2', name: 'Fake', baseUrl: fake.url, needsKey: false, models: ['m'] });
+    store.set('selected', { providerId: 'fakeedit2', model: 'm' });
+    const quick = new QuickEdit({ runtime, runner, emit: () => {} });
+    const whole = await quick.propose({ id: 'w', root, rel: 'README.md', instruction: 'better title' });
+    assert.strictEqual(whole.content, '# Demo project\n', 'the final line break is kept');
+    assert.ok(whole.whole);
+    await assert.rejects(quick.propose({ id: 'a', root, rel: 'src/app.js', startLine: 1, endLine: 3, instruction: 'x' }), /ran out of room/);
+    await assert.rejects(quick.propose({ id: 'b', root, rel: 'src/app.js', startLine: 1, endLine: 3, instruction: 'x' }), /placeholder/);
+    await assert.rejects(quick.propose({ id: 'c', root, rel: 'src/app.js', startLine: 1, endLine: 3, instruction: 'x' }), /returned nothing/);
+    await assert.rejects(quick.propose({ id: 'd', root, rel: 'src/app.js', instruction: '  ' }), /Say what to change/);
+    fake.server.close();
+    assert.ok(fs.readFileSync(path.join(root, 'src', 'app.js'), 'utf8').includes('return "hello";'));
   });
 
   await test('plain chat works and a provider error is shown, not thrown', async () => {
