@@ -10,6 +10,7 @@ import * as previewView from './views/preview.js';
 import * as modelsView from './views/models.js';
 import * as settingsView from './views/settings.js';
 import { openCloneDialog } from './github.js';
+import { initEdited } from './edited.js';
 
 const VIEWS = { chat: chatView, files: filesView, preview: previewView, models: modelsView, settings: settingsView };
 const NAV = [
@@ -137,6 +138,7 @@ async function boot() {
   buildSidebar();
   mountModelPicker(document.getElementById('titlebar-center'));
   for (const [id, view] of Object.entries(VIEWS)) view.mount(document.getElementById(`view-${id}`));
+  initEdited();
 
   on('navigate', ({ view, detail }) => switchView(view, detail));
   on('chats', renderChats);

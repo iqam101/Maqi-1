@@ -5,6 +5,7 @@ import { state, call, on, emit, listen, selectedModel } from '../state.js';
 import { highlight } from '../markdown.js';
 import { toast, toastError, run, emptyState, confirm } from '../ui.js';
 import { createTree } from '../tree.js';
+import { editedMarks } from '../edited.js';
 import { fileRow, renderDiff, openReview, openHistory, undoChange, keepChange, commitChange } from '../changes.js';
 import { connectFolder, openFolder, disconnectFolder, goto } from '../actions.js';
 import { openCloneDialog } from '../github.js';
@@ -188,7 +189,8 @@ function askBar(file) {
 function renderViewer() {
   const file = current;
   view = {};
-  const head = h('div', { class: 'viewer-head' }, h('span', { class: 'path' }, file.rel), h('span', { class: 'faint small' }, fmtBytes(file.size)));
+  view.edited = h('span', { class: 'chip accent', hidden: !editedMarks().has(file.rel), title: 'Maqi changed this file and the change is waiting for your review, under "Changes by Maqi" on the right.' }, 'Edited');
+  const head = h('div', { class: 'viewer-head' }, h('span', { class: 'path' }, file.rel), h('span', { class: 'faint small' }, fmtBytes(file.size)), view.edited);
   const body = h('div', { class: 'viewer-body' });
   view.body = body;
   let bar = null;
@@ -252,11 +254,13 @@ function renderViewer() {
       document.addEventListener('mouseup', up);
     });
     body.append(code);
-    head.append(
+    // Element.append() would print a missing button as the word "null", so those are left out first.
+    head.append(...[
       h('button', { class: 'btn small ghost', title: 'Mention this file (and the selected lines) in the chat', onclick: () => { emit('mention', file.sel ? { rel: file.rel, from: file.sel.from, to: file.sel.to } : file.rel); goto('chat'); } }, icon('at', 14), 'Ask Maqi'),
       /\.html?$/i.test(file.rel) ? h('button', { class: 'btn small ghost', title: 'See this page running, here or in your browser', onclick: () => goto('preview', { entry: file.rel }) }, icon('play', 14), 'Preview') : null,
       h('button', { class: 'btn small ghost', title: 'Show in File Explorer', onclick: () => call('ws.reveal', state.workspace, file.rel).catch(toastError) }, icon('external', 14)),
-      file.truncated ? h('span', { class: 'chip warn' }, 'Too large to edit') : h('button', { class: 'btn small', title: 'Type in the file yourself', onclick: () => { file.editing = true; renderViewer(); } }, icon('edit', 14), 'Edit'));
+      file.truncated ? h('span', { class: 'chip warn' }, 'Too large to edit') : h('button', { class: 'btn small', title: 'Type in the file yourself', onclick: () => { file.editing = true; renderViewer(); } }, icon('edit', 14), 'Edit'),
+    ].filter(Boolean));
     if (!file.truncated) bar = askBar(file);
   }
   clear(els.viewer).append(...[head, body, bar].filter(Boolean));
@@ -355,7 +359,7 @@ function render() {
     return;
   }
   els.root.className = 'files';
-  tree = createTree({ root: state.workspace, onOpen: openFile, onMention: (rel) => { emit('mention', rel); goto('chat'); } });
+  tree = createTree({ root: state.workspace, onOpen: openFile, onMention: (rel) => { emit('mention', rel); goto('chat'); }, marks: editedMarks });
   els.viewer = h('div', { class: 'files-viewer' });
   els.side = h('aside', { class: 'files-side' });
   els.root.append(
@@ -387,6 +391,11 @@ export function mount(container) {
   };
   on('files-changed', filesChanged);
   on('changes-updated', filesChanged);
+  on('edited', () => {
+    if (tree) tree.mark();
+    // The "Edited by Maqi" chip on the open file follows its state.
+    if (current && view.edited) view.edited.hidden = !editedMarks().has(current.rel);
+  });
   listen('edit:event', onEditEvent);
   render();
 }

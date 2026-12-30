@@ -1,6 +1,6 @@
 // Chat view: the conversation, live streaming, tool steps, approvals and the
 // "files changed" card with review / undo / keep / commit.
-import { h, icon, clear, baseName } from '../dom.js';
+import { h, icon, clear, baseName, debounce } from '../dom.js';
 import { state, call, on, emit, listen, selectedModel, setSetting } from '../state.js';
 import { renderMarkdown } from '../markdown.js';
 import { toast, toastError } from '../ui.js';
@@ -10,8 +10,9 @@ import { startRain } from '../rain.js';
 import { connectFolder, disconnectFolder, openFolder, goto } from '../actions.js';
 import { openModelPicker } from '../modelPicker.js';
 import { openCloneDialog } from '../github.js';
+import { editedMarks } from '../edited.js';
 
-const TOOL_ICONS = { list_dir: 'folder', read_file: 'eye', search_text: 'search', find_files: 'search', write_file: 'file', edit_file: 'edit', delete_file: 'trash', run_command: 'terminal' };
+const TOOL_ICONS = { list_dir: 'folder', read_file: 'eye', search_text: 'search', find_files: 'search', write_file: 'file', edit_file: 'edit', delete_file: 'trash', run_command: 'terminal', run_project: 'play' };
 const STATE_LABEL = { kept: 'Kept', undone: 'Undone', committed: 'Committed' };
 
 const els = {};
@@ -48,7 +49,7 @@ function assistantNode(m) {
       thinkingBlock(m.reasoning, streaming && !m.content),
       md,
       streaming ? h('span', { class: 'cursor-wrap' }, h('span', { class: 'cursor' })) : null,
-      m.stopped ? h('div', { class: 'meta' }, 'Stopped') : null,
+      m.stopped ? h('div', { class: 'meta' }, m.interrupted ? 'Interrupted by your next message' : 'Stopped') : null,
       m.notice ? h('div', { class: 'notice' }, m.notice) : null,
       m.error ? h('div', { class: 'error' }, m.error) : null));
 }
@@ -87,11 +88,26 @@ function changesNode(m) {
   return card;
 }
 
+/** A project that was started from the chat: where it runs, and ways to look at it. */
+function previewNode(m) {
+  const what = m.url || m.command || 'the project';
+  return h('div', { class: 'changes run-card' },
+    h('div', { class: 'changes-head' }, icon('play', 15), m.url ? 'Running on this PC' : 'Started', h('span', { class: 'grow' }),
+      m.http ? h('span', { class: `chip ${m.http < 400 ? 'accent' : 'warn'}` }, m.http < 400 ? 'Page answered' : `Error ${m.http}`) : null),
+    h('div', { class: 'run-where mono selectable' }, what, m.title ? h('span', { class: 'faint' }, `  ·  ${m.title}`) : null),
+    h('div', { class: 'changes-actions' },
+      h('button', { class: 'btn small primary', onclick: () => goto('preview') }, icon('play', 14), 'Open preview'),
+      m.url ? h('button', { class: 'btn small', onclick: () => call('app.openExternal', m.url).catch(toastError) }, icon('external', 14), 'Browser') : null,
+      h('button', { class: 'btn small danger', onclick: () => call('run.stop').then(() => toast('Stopped the project.', 'ok'), toastError) }, icon('stop', 14), 'Stop'),
+      h('span', { class: 'hint' }, 'Say "stop it" to end it')));
+}
+
 function buildNode(m) {
   if (m.role === 'user') return h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, m.content));
   if (m.role === 'assistant') return assistantNode(m);
   if (m.role === 'tool') return toolNode(m);
   if (m.role === 'changes') return changesNode(m);
+  if (m.role === 'preview') return previewNode(m);
   return h('div', { hidden: true });
 }
 
@@ -219,14 +235,20 @@ function renderComposer() {
     els.folder.title = 'Choose the project folder Maqi may read and edit';
     els.folder.append(icon('folder', 14), h('span', { class: 'name' }, 'Connect folder'));
   }
+  // While Maqi is working, an empty box offers Stop; once something is typed
+  // it offers Send, which interrupts the work and moves on to that message.
+  const typed = Boolean(els.input.value.trim());
+  const stop = running && !typed;
   clear(els.send);
-  els.send.classList.toggle('stop', running);
-  els.send.title = running ? 'Stop' : 'Send (Enter)';
-  els.send.append(icon(running ? 'stop' : 'send', 16));
-  els.send.disabled = !running && !els.input.value.trim();
-  els.input.placeholder = state.mode === 'agent'
-    ? (state.workspace ? `Tell Maqi what to do in ${baseName(state.workspace)}…` : 'Connect a folder, then tell Maqi what to change…')
-    : 'Ask anything…';
+  els.send.classList.toggle('stop', stop);
+  els.send.title = stop ? 'Stop' : running ? 'Send now (interrupts what Maqi is doing)' : 'Send (Enter)';
+  els.send.append(icon(stop ? 'stop' : 'send', 16));
+  els.send.disabled = !running && !typed;
+  els.input.placeholder = running ? 'Type the next step to interrupt and move on…'
+    : state.mode === 'agent'
+      ? (state.workspace ? `Tell Maqi what to do in ${baseName(state.workspace)}…` : 'Connect a folder, then tell Maqi what to change…')
+      : 'Ask anything…';
+  els.hint.textContent = running ? 'Enter sends your next step and interrupts the current one · Shift+Enter for a new line' : 'Enter to send · Shift+Enter for a new line · Say "run" to start the project';
   if (!running) setStatus('');
 }
 
@@ -241,6 +263,7 @@ function renderSide() {
     root: state.workspace,
     onOpen: (rel) => goto('files', { open: rel }),
     onMention: (rel) => insertText(`\`${rel}\` `),
+    marks: editedMarks,
   });
   els.sideBody.append(tree.el);
 }
@@ -261,23 +284,30 @@ function insertText(text) {
 
 // ---- actions ----------------------------------------------------------------------
 async function send() {
-  if (isRunning()) { call('chat.stop', chat.id).catch(toastError); return; }
   const text = els.input.value.trim();
+  if (isRunning() && !text) { call('chat.stop', chat.id).catch(toastError); return; }
   if (!text) return;
+  // "run", "start the app", "stop it": the app does these itself, so no model is needed.
+  const action = state.workspace ? await call('chat.intent', text).catch(() => '') : '';
   const model = selectedModel();
-  if (!model || model.missing) { toast('Choose a model first.'); openModelPicker(); return; }
-  if (state.mode === 'agent' && !state.workspace) {
+  const usable = Boolean(model && !model.missing);
+  if (!action && !usable) { toast('Choose a model first.'); openModelPicker(); return; }
+  if (!action && state.mode === 'agent' && !state.workspace) {
     const dir = await connectFolder();
     if (!dir) return;
   }
+  const modelRef = usable ? { providerId: model.providerId, model: model.model } : undefined;
   try {
     if (!chat) {
-      chat = await call('chats.create', { workspace: state.workspace, mode: state.mode, modelRef: { providerId: model.providerId, model: model.model } });
+      chat = await call('chats.create', { workspace: state.workspace, mode: state.mode, modelRef });
       state.chatId = chat.id;
     }
     els.input.value = '';
     autosize();
-    await call('chat.send', { chatId: chat.id, text, mode: state.mode, modelRef: { providerId: model.providerId, model: model.model }, workspace: state.mode === 'agent' ? state.workspace : '' });
+    // Sending while Maqi is still working ends that work first; the main process waits for it.
+    if (isRunning()) setStatus('Stopping the current step…');
+    if (action) await call('chat.run', { chatId: chat.id, text, action, workspace: state.workspace });
+    else await call('chat.send', { chatId: chat.id, text, mode: state.mode, modelRef, workspace: state.mode === 'agent' ? state.workspace : '' });
   } catch (err) {
     toastError(err);
     if (!els.input.value) { els.input.value = text; autosize(); }
@@ -312,9 +342,9 @@ function mergeMeta(meta) {
 
 function onEvent(e) {
   if (e.type === 'running') { state.running.add(e.chatId); emit('chats'); }
-  if (e.type === 'done') { state.running.delete(e.chatId); mergeMeta(e.meta); }
+  if (e.type === 'done') { state.running.delete(e.chatId); mergeMeta(e.meta); emit('agent-done'); }
   if (e.type === 'meta') mergeMeta(e.meta);
-  if (e.type === 'file-changed') emit('files-changed', e.path);
+  if (e.type === 'file-changed') { emit('agent-edit', e.path); emit('files-changed', e.path); }
   if (!chat || e.chatId !== chat.id) return;
 
   switch (e.type) {
@@ -322,6 +352,11 @@ function onEvent(e) {
       chat.messages.push(e.message);
       appendMessage(e.message);
       if (e.message.role === 'assistant' && e.message.streaming) live.set(e.message.id, { content: '', reasoning: '' });
+      // The user typed "run": show the result straight away, here or in their browser.
+      if (e.message.role === 'preview' && e.message.auto) {
+        if (e.message.browser && e.message.url) call('app.openExternal', e.message.url).catch(toastError);
+        else goto('preview');
+      }
       break;
     case 'delta': {
       const data = live.get(e.messageId);
@@ -406,6 +441,7 @@ export function mount(container) {
     h('button', { dataset: { mode: 'agent' }, onclick: async () => { if (!state.workspace && !(await connectFolder())) return; state.mode = 'agent'; renderComposer(); renderHead(); } }, icon('bolt', 14), 'Agent'));
   els.folder = h('button', { class: 'folder-chip', onclick: () => (state.workspace ? goto('files') : connectFolder()) });
   els.send = h('button', { class: 'send', onclick: send });
+  els.hint = h('div', { class: 'composer-hint' });
   els.sideBody = h('div', { class: 'panel-body' });
   els.side = h('aside', { class: 'chat-side', hidden: true },
     h('div', { class: 'panel-head' }, h('span', { class: 'title' }, 'Project files'),
@@ -419,13 +455,14 @@ export function mount(container) {
       h('div', { class: 'chat-bottom' }, h('div', { class: 'chat-bottom-inner' },
         els.status,
         h('div', { class: 'composer' }, els.input, h('div', { class: 'composer-bar' }, els.mode, els.folder, h('span', { class: 'grow' }), els.send)),
-        h('div', { class: 'composer-hint' }, 'Enter to send · Shift+Enter for a new line')))),
+        els.hint))),
     els.side);
   container.append(els.root);
 
   els.input.addEventListener('input', () => { autosize(); renderComposer(); });
   els.input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!isRunning()) send(); }
+    // While Maqi is working, Enter with text sends it as the next step; an empty box does nothing.
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!isRunning() || els.input.value.trim()) send(); }
   });
   // Copy buttons on code blocks, and remembering when the user opens "Thinking".
   els.inner.addEventListener('click', (e) => {
@@ -440,6 +477,9 @@ export function mount(container) {
   });
 
   listen('chat:event', onEvent);
+  on('edited', () => { if (tree) tree.mark(); });
+  // A file the agent has just created shows up in the tree while it is still working.
+  on('agent-edit', debounce(() => { if (tree) tree.refresh(); }, 400));
   on('workspace', () => { renderSide(); renderHead(); renderComposer(); if (!chat || !chat.messages.length) welcome(); });
   on('settings', () => { if (!chat || !chat.messages.length) welcome(); });
   on('local', () => { if (!chat || !chat.messages.length) welcome(); });

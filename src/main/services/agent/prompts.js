@@ -14,7 +14,7 @@ How to work:
 - To change part of a file, use edit_file with just the lines that change. Use write_file only to create a file or when most of a file changes, and then write out every line. Never shorten a file or put a note such as "rest of the code" in place of real lines.
 - Write in the languages and libraries this project already uses (listed below). Do not switch language or add a framework unless the user asks for it.
 - If a tool reports an error, read the message and try a different way instead of repeating the call.
-- Do not start a web server or any program that keeps running with run_command; it would never finish. To see the site, the user opens the Preview screen of this app, which runs the project and shows the page.
+- When the user says run, start, preview or test it, call run_project. It starts the app or site, shows it on the Preview screen and tells you whether the page answered and what the project printed; if it reports an error, fix the cause and run it again. Never start a web server or any program that keeps running with run_command; that call would not finish.
 - When you are done, say in a few lines what you changed and where. The user reviews your changes and can undo or commit them, so do not ask for permission before each edit.
 
 About this project:

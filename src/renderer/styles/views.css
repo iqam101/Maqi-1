@@ -16,6 +16,13 @@
 .tree-row.dir .ico { color: var(--accent); }
 .tree-row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-row.heavy .name { color: var(--text-faint); }
+/* Files Maqi edited that are still waiting for review, and the folders that hold them. */
+.tree-row.edited.file .name { color: var(--accent); font-weight: 600; }
+.tree-row.edited.file { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.tree-row .mark { flex: none; font-size: .72em; line-height: 1; letter-spacing: .02em; color: var(--accent); }
+.tree-row .mark:empty:not(.inside) { display: none; }
+.tree-row .mark.added, .tree-row .mark.modified { padding: 3px 6px; border-radius: 8px; background: var(--accent-soft); }
+.tree-row .mark.inside { width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--accent); }
 .tree-row .act { all: unset; visibility: hidden; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 5px; color: var(--text-dim); cursor: pointer; }
 .tree-row:hover .act { visibility: visible; }
 .tree-row .act:hover { background: var(--surface-2); color: var(--accent); }

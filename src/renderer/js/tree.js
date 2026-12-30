@@ -4,9 +4,10 @@ import { h, icon, clear } from './dom.js';
 import { call } from './state.js';
 
 /**
- * @param {{root:string, onOpen:(rel:string)=>void, onMention?:(rel:string)=>void}} options
+ * @param {{root:string, onOpen:(rel:string)=>void, onMention?:(rel:string)=>void, marks?:()=>Map<string,string>}} options
+ *   marks: path -> 'added' | 'modified' for files to highlight as edited
  */
-export function createTree({ root, onOpen, onMention }) {
+export function createTree({ root, onOpen, onMention, marks }) {
   const el = h('div', { class: 'tree' });
   const open = new Set(['']);
   let active = '';
@@ -49,12 +50,31 @@ export function createTree({ root, onOpen, onMention }) {
       h('span', { class: 'twist' }, isDir ? icon('chevron', 12) : null),
       h('span', { class: 'ico' }, icon(isDir ? 'folder' : 'file', 14)),
       h('span', { class: 'name' }, entry.name),
+      h('span', { class: 'mark' }),
       !isDir && onMention ? h('button', { class: 'act', title: 'Mention this file in the chat', onclick: (e) => { e.stopPropagation(); onMention(entry.rel); } }, icon('at', 13)) : null);
       container.append(row);
       if (children) {
         container.append(children);
         if (open.has(entry.rel)) renderDir(children, entry.rel, depth + 1);
       }
+    }
+    mark(container);
+  }
+
+  /** Highlights edited files, and the folders that hold them, without reloading anything. */
+  function mark(scope = el) {
+    const map = marks ? marks() : null;
+    const paths = map ? [...map.keys()] : [];
+    for (const row of scope.querySelectorAll('.tree-row')) {
+      const rel = row.dataset.rel;
+      let status = '';
+      if (row.classList.contains('file')) status = (map && map.get(rel)) || '';
+      else if (paths.some((p) => p.startsWith(`${rel}/`))) status = 'inside';
+      row.classList.toggle('edited', Boolean(status));
+      const badge = row.querySelector('.mark');
+      badge.textContent = status === 'added' ? 'New' : status === 'modified' ? 'Edited' : '';
+      badge.className = `mark ${status}`;
+      badge.title = status === 'inside' ? 'Maqi edited files in this folder' : status ? 'Edited by Maqi. Review it under "Changes by Maqi" on the Files screen.' : '';
     }
   }
 
@@ -66,5 +86,5 @@ export function createTree({ root, onOpen, onMention }) {
 
   const refresh = () => renderDir(el, '', 0);
   refresh();
-  return { el, refresh, setActive };
+  return { el, refresh, setActive, mark: () => mark() };
 }

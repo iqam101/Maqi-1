@@ -55,6 +55,12 @@ const TOOLS = [
     parameters: schema({ command: str('The command line to run.') }, ['command']),
     command: true,
   },
+  {
+    name: 'run_project',
+    description: 'Start this project on the user\'s PC so it can be seen and tested (a website opens on the app\'s Preview screen). Use it when the user says run, start, preview or test it. Returns the address, whether the page answered, and what the project printed. The project keeps running afterwards; calling this again restarts it.',
+    parameters: schema({ command: str('The command that starts the project, for example "npm run dev". Optional: leave it out and the app starts the project the usual way.') }),
+    project: true,
+  },
 ];
 
 const byName = new Map(TOOLS.map((t) => [t.name, t]));
@@ -320,7 +326,7 @@ const EXECUTORS = { list_dir: listDir, read_file: readFile, search_text: searchT
 
 /**
  * @param {{id:string,name:string,args:object,argsError?:string}} call
- * @param {object} ctx { root, checkpoint, limits, signal, approveEdit, approveCommand, onFileChanged }
+ * @param {object} ctx { root, checkpoint, limits, signal, approveEdit, approveCommand, onFileChanged, runProject? }
  */
 async function execute(call, ctx) {
   const tool = byName.get(call.name);
@@ -332,6 +338,12 @@ async function execute(call, ctx) {
     if (tool.command) {
       if (!(await ctx.approveCommand(call.args.command))) return { text: 'The user did not allow this command.', isError: true, summary: `Declined: ${call.args.command.slice(0, 80)}` };
       return await runCommand(call.args, ctx);
+    }
+    if (tool.project) {
+      if (!ctx.runProject) return { text: 'Running the project is not available here.', isError: true, summary: 'Could not run the project' };
+      const outcome = await ctx.runProject(call.args);
+      outcome.text = clip(outcome.text, ctx.limits.resultChars);
+      return outcome;
     }
     const result = await EXECUTORS[call.name](call.args, ctx);
     result.text = clip(result.text, ctx.limits.resultChars);

@@ -81,6 +81,9 @@ details.tool-row pre { margin: 0; padding: 8px 12px 10px; max-height: 280px; ove
 .changes { margin-left: 38px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--surface); overflow: hidden; animation: rise .14s ease-out; }
 .changes-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); font-weight: 600; }
 .changes-head .state { margin-left: auto; }
+/* A project started from the chat ("run"). */
+.run-card .changes-head svg { color: var(--accent); }
+.run-where { padding: 10px 14px; font-size: .92em; overflow-wrap: anywhere; }
 .changes-files { padding: 6px 8px; display: flex; flex-direction: column; gap: 1px; max-height: 220px; overflow-y: auto; }
 .changes-file { display: flex; align-items: center; gap: 9px; padding: 4px 6px; border-radius: 6px; cursor: pointer; font-family: var(--font-mono); font-size: .9em; }
 .changes-file:hover { background: var(--surface-2); }

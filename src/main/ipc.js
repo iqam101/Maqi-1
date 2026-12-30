@@ -9,6 +9,7 @@ const store = require('./store');
 const hardware = require('./services/hardware');
 const localModels = require('./services/localModels');
 const chats = require('./services/chats');
+const { intent } = require('./services/agent/runner');
 const ws = require('./services/workspace');
 const project = require('./services/project');
 const checkpoints = require('./services/checkpoints');
@@ -181,6 +182,9 @@ function register({ getWindow, downloads, runtime, runner, quick, preview, updat
     'chats.remove': (id) => { runner.stop(id); chats.remove(id); return chats.list(); },
     'chats.rename': (id, title) => chats.rename(id, title),
     'chat.send': (payload) => runner.send({ ...payload, workspace: payload.workspace ? root(payload.workspace) : '' }),
+    // "run" or "stop it" typed in the chat: done by the app itself, without a model.
+    'chat.intent': (text) => intent(text),
+    'chat.run': (payload) => runner.quick({ chatId: payload.chatId, text: payload.text, action: payload.action === 'stop' ? 'stop' : 'start', workspace: root(payload.workspace) }),
     'chat.stop': (id) => runner.stop(id),
     'chat.approval': (chatId, requestId, decision) => runner.answerApproval(chatId, requestId, decision),
 

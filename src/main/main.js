@@ -38,9 +38,9 @@ const send = (channel, payload) => {
 
 const downloads = new DownloadManager();
 const runtime = new LlamaRuntime(downloads);
-const runner = new ChatRunner({ runtime, emit: (chatId, type, data) => send('chat:event', { chatId, type, ...(data || {}) }) });
-const quick = new QuickEdit({ runtime, runner, emit: (id, type, data) => send('edit:event', { id, type, ...(data || {}) }) });
 const preview = new ProjectRunner();
+const runner = new ChatRunner({ runtime, preview, emit: (chatId, type, data) => send('chat:event', { chatId, type, ...(data || {}) }) });
+const quick = new QuickEdit({ runtime, runner, emit: (id, type, data) => send('edit:event', { id, type, ...(data || {}) }) });
 const updater = new Updater({
   downloads,
   currentVersion: app.getVersion(),

@@ -195,6 +195,27 @@ class ProjectRunner extends EventEmitter {
     return this.status();
   }
 
+  /**
+   * Starts the project and waits until it is up, has failed or ended, or
+   * `waitMs` has passed (some projects never print an address).
+   */
+  async startAndWait({ root, kind, command, entry, signal, waitMs = 25000 }) {
+    const first = await this.start({ root, kind, command, entry });
+    if (first.state !== 'starting') return first;
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.off('update', onUpdate);
+        if (signal) signal.removeEventListener('abort', finish);
+        resolve(this.status());
+      };
+      const onUpdate = (s) => { if (s.state !== 'starting') finish(); };
+      const timer = setTimeout(finish, waitMs);
+      this.on('update', onUpdate);
+      if (signal) signal.addEventListener('abort', finish, { once: true });
+    });
+  }
+
   findUrl(run, text) {
     const m = LOCAL_URL.exec(text);
     if (!m) return;
@@ -247,4 +268,27 @@ class ProjectRunner extends EventEmitter {
   }
 }
 
-module.exports = { ProjectRunner, serveFolder };
+/**
+ * Asks a page on this PC whether it answers. A server that has just printed
+ * its address may need a moment, so a refused connection is tried again.
+ * @returns {Promise<{ok:boolean, status:number, title:string, error:string}>}
+ */
+async function probe(url, { tries = 4, signal } = {}) {
+  if (!LOCAL_URL.test(String(url || ''))) return { ok: false, status: 0, title: '', error: 'Not a page on this PC.' };
+  let error = '';
+  for (let i = 0; i < tries; i++) {
+    if (signal && signal.aborted) break;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000), redirect: 'follow', headers: { Accept: 'text/html,*/*' } });
+      const body = (await res.text()).slice(0, 200000);
+      const title = /<title[^>]*>([^<]*)<\/title>/i.exec(body);
+      return { ok: res.ok, status: res.status, title: title ? title[1].trim().replace(/\s+/g, ' ').slice(0, 120) : '', error: '' };
+    } catch (err) {
+      error = (err.cause && err.cause.code) || err.name || 'no answer';
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  }
+  return { ok: false, status: 0, title: '', error };
+}
+
+module.exports = { ProjectRunner, serveFolder, probe };

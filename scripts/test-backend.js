@@ -22,7 +22,7 @@ const { execute } = require('../src/main/services/agent/tools');
 const checkpoints = require('../src/main/services/checkpoints');
 const chats = require('../src/main/services/chats');
 const ws = require('../src/main/services/workspace');
-const { ChatRunner } = require('../src/main/services/agent/runner');
+const { ChatRunner, intent } = require('../src/main/services/agent/runner');
 const { QuickEdit } = require('../src/main/services/agent/quickEdit');
 const project = require('../src/main/services/project');
 const { ProjectRunner } = require('../src/main/services/preview');
@@ -72,6 +72,7 @@ function fakeServer(script) {
       const sendChunk = (delta, finish = null) => res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finish }] })}\n\n`);
       const text = step.text || '';
       for (let i = 0; i < text.length; i += 7) sendChunk({ content: text.slice(i, i + 7) });
+      if (step.hang) return; // keeps "writing" until the app gives up on it
       if (step.toolCalls) {
         step.toolCalls.forEach((call, index) => {
           // rawArgs sends the argument text as given, e.g. JSON that stops half-way.
@@ -679,6 +680,83 @@ async function runTurn(runner, events, payload) {
     assert.strictEqual(runs.status().state, 'stopped');
     await assert.rejects(fetch(status.url.replace('localhost', '127.0.0.1')), 'the project is no longer running');
     await assert.rejects(runs.start({ root, kind: 'command', command: '  ' }), /Type the command/);
+  });
+
+  await test('"run" and "stop it" are understood, longer requests are left to the model', () => {
+    for (const text of ['run', 'Run it', 'run the app', 'RUN IT LOCALLY', 'start the server', 'please run it', 'ok run it now', 'preview', 'launch the site', 'test it', 'run it in the browser', 'open the app', 'Run it to test.', 'run my project']) assert.strictEqual(intent(text), 'start', text);
+    for (const text of ['stop it', 'stop the server', 'close the app', 'Kill the preview.']) assert.strictEqual(intent(text), 'stop', text);
+    for (const text of ['run the tests', 'run npm install', 'fix the header then run it', 'test', 'open', 'stop', 'how do I run it?', 'start a new file called app.js', 'running', 'open index.html', '']) assert.strictEqual(intent(text), '', text);
+  });
+
+  await test('the next message interrupts the work in progress and is handled next', async () => {
+    const root = makeProject();
+    const fake = await fakeServer([
+      { toolCalls: [{ name: 'edit_file', args: { path: 'src/app.js', old_text: '"hello"', new_text: '"first"' } }] },
+      { text: 'Now I will carry on with a long', hang: true },
+      { text: 'Doing the second thing instead.' },
+    ]);
+    store.saveProvider({ id: 'fakeint', name: 'Fake', baseUrl: fake.url, needsKey: false, models: ['m'] });
+    const chat = chats.create({});
+    const payload = { chatId: chat.id, mode: 'agent', modelRef: { providerId: 'fakeint', model: 'm' }, workspace: root };
+    events.list = [];
+    let dones = 0;
+    const finished = new Promise((resolve) => { events.onDone = () => { if (++dones === 2) resolve(); }; });
+    await runner.send({ ...payload, text: 'Do the first thing' });
+    // Wait until the second reply is being written, then send the next step.
+    for (let i = 0; i < 200 && !(fake.seen.length === 2 && events.list.some((e) => e.type === 'delta' && /carry on/.test(e.text))); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(runner.isRunning(chat.id), 'the first turn is still working');
+    await runner.send({ ...payload, text: 'Do the second thing' });
+    await finished;
+    fake.server.close();
+    const saved = chats.load(chat.id);
+    assert.deepStrictEqual(saved.messages.map((m) => m.role), ['user', 'assistant', 'tool', 'assistant', 'changes', 'user', 'assistant'], JSON.stringify(saved.messages.map((m) => m.error || m.content)));
+    const cut = saved.messages[3];
+    assert.ok(cut.stopped && cut.interrupted && /carry on/.test(cut.content), 'what was written so far is kept and marked');
+    assert.strictEqual(saved.messages[4].files[0].path, 'src/app.js', 'the edit made before the interruption gets its own card');
+    assert.strictEqual(saved.messages[6].content, 'Doing the second thing instead.');
+    const sent = fake.seen[2].messages.filter((m) => m.role === 'user').map((m) => m.content);
+    assert.deepStrictEqual(sent, ['Do the first thing', 'Do the second thing'], 'the model sees both requests');
+    assert.ok(!runner.isRunning(chat.id));
+  });
+
+  await test('run: the agent starts the project and hears whether the page answered', async () => {
+    const root = makeProject();
+    fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><title>Shop front</title><h1>Hi</h1>');
+    runner.preview = new ProjectRunner();
+    const fake = await fakeServer([{ toolCalls: [{ name: 'run_project', args: {} }] }, { text: 'It is running.' }]);
+    store.saveProvider({ id: 'fakerun', name: 'Fake', baseUrl: fake.url, needsKey: false, models: ['m'] });
+    const chat = chats.create({});
+    events.list = [];
+    await runTurn(runner, events, { chatId: chat.id, text: 'Fix the title and run it so I can check', mode: 'agent', modelRef: { providerId: 'fakerun', model: 'm' }, workspace: root });
+    fake.server.close();
+    let saved = chats.load(chat.id);
+    assert.deepStrictEqual(saved.messages.map((m) => m.role), ['user', 'assistant', 'tool', 'preview', 'assistant']);
+    const result = saved.messages[2];
+    assert.ok(!result.isError && /running at http:\/\/127\.0\.0\.1:\d+\//.test(result.content) && /HTTP 200/.test(result.content) && /title "Shop front"/.test(result.content), result.content);
+    const card = saved.messages[3];
+    assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/$/.test(card.url) && card.http === 200 && !card.auto);
+    assert.ok(fake.seen[1].messages.every((m) => ['system', 'user', 'assistant', 'tool'].includes(m.role)), 'the card is not sent to the model');
+    assert.strictEqual(runner.preview.status().state, 'running');
+
+    // The user types "stop it", then "run": done by the app, with no model at all.
+    const turn = (text, action) => { const done = new Promise((resolve) => { events.onDone = resolve; }); return runner.quick({ chatId: chat.id, text, action, workspace: root }).then(() => done); };
+    await turn('stop it', 'stop');
+    assert.strictEqual(runner.preview.status().state, 'stopped');
+    await turn('run', 'start');
+    saved = chats.load(chat.id);
+    const last = saved.messages.slice(-5).map((m) => `${m.role}:${m.role === 'preview' ? (m.auto ? 'auto' : '') : m.content.slice(0, 26)}`);
+    assert.deepStrictEqual(last, ['user:stop it', 'assistant:Stopped the project.', 'user:run', 'assistant:The project is running at ', 'preview:auto']);
+    assert.strictEqual(runner.preview.status().state, 'running');
+    assert.strictEqual(fake.seen.length, 2, 'no model call was made for "run"');
+    await runner.preview.stop();
+
+    // Packages missing: said plainly instead of starting something that cannot work.
+    const other = makeProject();
+    fs.writeFileSync(path.join(other, 'package.json'), JSON.stringify({ scripts: { dev: 'node server.js' }, dependencies: { 'left-pad': '1.0.0' } }));
+    const blocked = await runner.runProject(other, { controller: new AbortController(), approvals: new Map(), always: {} }, { ask: false });
+    assert.ok(blocked.isError && /npm install/.test(blocked.text) && /not downloaded/.test(blocked.userText) && !blocked.card, blocked.text);
+    assert.notStrictEqual(runner.preview.status().state, 'running');
+    runner.preview = null;
   });
 
   await test('plain chat works and a provider error is shown, not thrown', async () => {
