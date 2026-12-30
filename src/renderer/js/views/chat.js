@@ -20,6 +20,8 @@ const nodes = new Map(); // message id -> element
 const live = new Map();  // message id -> { content, reasoning } while streaming
 const dirty = new Set();
 let chat = null;         // open chat, or null for a new unsaved one
+let openedPreview = false; // "run" was typed and the Preview screen was opened for it
+let projectRun = { state: 'idle', root: '' }; // what the app is running for the user right now
 let stopRain = null;
 let tree = null;
 let frame = 0;
@@ -90,7 +92,14 @@ function changesNode(m) {
 
 /** A project that was started from the chat: where it runs, and ways to look at it. */
 function previewNode(m) {
-  const what = m.url || m.command || 'the project';
+  if (m.state === 'install') {
+    return h('div', { class: 'changes run-card' },
+      h('div', { class: 'changes-head' }, icon('download', 15), 'One step first'),
+      h('div', { class: 'run-where' }, 'The packages this project needs are not downloaded yet. The Preview screen downloads them with ', h('span', { class: 'mono' }, m.command), '.'),
+      h('div', { class: 'changes-actions' }, h('button', { class: 'btn small primary', onclick: () => goto('preview') }, icon('play', 14), 'Open preview')));
+  }
+  const parts = m.parts || [];
+  const what = `${m.url || m.command || 'the project'}${parts.length ? `  ·  with ${parts.join(', ')}` : ''}`;
   return h('div', { class: 'changes run-card' },
     h('div', { class: 'changes-head' }, icon('play', 15), m.url ? 'Running on this PC' : 'Started', h('span', { class: 'grow' }),
       m.http ? h('span', { class: `chip ${m.http < 400 ? 'accent' : 'warn'}` }, m.http < 400 ? 'Page answered' : `Error ${m.http}`) : null),
@@ -235,6 +244,13 @@ function renderComposer() {
     els.folder.title = 'Choose the project folder Maqi may read and edit';
     els.folder.append(icon('folder', 14), h('span', { class: 'name' }, 'Connect folder'));
   }
+  // The run button: there whenever a project folder is connected, so starting
+  // the project never depends on a model understanding the word "run".
+  const up = projectUp();
+  els.run.hidden = !state.workspace;
+  els.run.classList.toggle('on', up);
+  els.run.title = up ? 'Stop the project that is running on this PC' : `Start ${baseName(state.workspace || '') || 'the project'} on this PC and open it on the Preview screen`;
+  clear(els.run).append(icon(up ? 'stop' : 'play', 14), h('span', { class: 'name' }, up ? 'Stop the project' : 'Run the project'));
   // While Maqi is working, an empty box offers Stop; once something is typed
   // it offers Send, which interrupts the work and moves on to that message.
   const typed = Boolean(els.input.value.trim());
@@ -288,7 +304,7 @@ async function send() {
   if (isRunning() && !text) { call('chat.stop', chat.id).catch(toastError); return; }
   if (!text) return;
   // "run", "start the app", "stop it": the app does these itself, so no model is needed.
-  const action = state.workspace ? await call('chat.intent', text).catch(() => '') : '';
+  const action = state.workspace ? await call('chat.intent', text, state.workspace).catch(() => '') : '';
   const model = selectedModel();
   const usable = Boolean(model && !model.missing);
   if (!action && !usable) { toast('Choose a model first.'); openModelPicker(); return; }
@@ -306,12 +322,42 @@ async function send() {
     autosize();
     // Sending while Maqi is still working ends that work first; the main process waits for it.
     if (isRunning()) setStatus('Stopping the current step…');
-    if (action) await call('chat.run', { chatId: chat.id, text, action, workspace: state.workspace });
+    if (action) await quickRun(text, action);
     else await call('chat.send', { chatId: chat.id, text, mode: state.mode, modelRef, workspace: state.mode === 'agent' ? state.workspace : '' });
   } catch (err) {
     toastError(err);
     if (!els.input.value) { els.input.value = text; autosize(); }
   }
+  renderComposer();
+}
+
+/** Starts or stops the project as a line of this chat, done by the app itself. */
+async function quickRun(text, action) {
+  await call('chat.run', { chatId: chat.id, text, action, workspace: state.workspace });
+  // The Preview screen shows the project starting, and the page as soon as it is up.
+  if (action === 'start' && !/\bbrowser\b/i.test(text)) { openedPreview = true; goto('preview'); }
+}
+
+const projectUp = () => Boolean(state.workspace) && projectRun.root === state.workspace && (projectRun.state === 'starting' || projectRun.state === 'running');
+
+/** The "Run the project" button (and "Stop the project" while it runs). */
+async function runButton() {
+  if (!state.workspace) return;
+  const stop = projectUp();
+  try {
+    if (isRunning()) {
+      // Maqi is in the middle of something: start or stop the project next to that work, without interrupting it.
+      if (stop) await call('run.stop'); else goto('preview', { run: true });
+      return;
+    }
+    if (!chat) {
+      const model = selectedModel();
+      const modelRef = model && !model.missing ? { providerId: model.providerId, model: model.model } : undefined;
+      chat = await call('chats.create', { workspace: state.workspace, mode: state.mode, modelRef });
+      state.chatId = chat.id;
+    }
+    await quickRun(stop ? 'Stop the project' : 'Run the project', stop ? 'stop' : 'start');
+  } catch (err) { toastError(err); }
   renderComposer();
 }
 
@@ -342,7 +388,14 @@ function mergeMeta(meta) {
 
 function onEvent(e) {
   if (e.type === 'running') { state.running.add(e.chatId); emit('chats'); }
-  if (e.type === 'done') { state.running.delete(e.chatId); mergeMeta(e.meta); emit('agent-done'); }
+  if (e.type === 'done') {
+    state.running.delete(e.chatId);
+    mergeMeta(e.meta);
+    emit('agent-done');
+    // "Run" left nothing to look at on the Preview screen (it ended, or could not start):
+    // what happened is written in the chat, so that is shown again.
+    if (openedPreview && chat && e.chatId === chat.id) { openedPreview = false; if (state.view === 'preview') goto('chat'); }
+  }
   if (e.type === 'meta') mergeMeta(e.meta);
   if (e.type === 'file-changed') { emit('agent-edit', e.path); emit('files-changed', e.path); }
   if (!chat || e.chatId !== chat.id) return;
@@ -355,7 +408,8 @@ function onEvent(e) {
       // The user typed "run": show the result straight away, here or in their browser.
       if (e.message.role === 'preview' && e.message.auto) {
         if (e.message.browser && e.message.url) call('app.openExternal', e.message.url).catch(toastError);
-        else goto('preview');
+        else if (!openedPreview) goto('preview'); // already opened when "run" was typed; no second jump
+        openedPreview = false;
       }
       break;
     case 'delta': {
@@ -440,6 +494,7 @@ export function mount(container) {
     h('button', { dataset: { mode: 'chat' }, onclick: () => { state.mode = 'chat'; renderComposer(); renderHead(); } }, icon('chat', 14), 'Chat'),
     h('button', { dataset: { mode: 'agent' }, onclick: async () => { if (!state.workspace && !(await connectFolder())) return; state.mode = 'agent'; renderComposer(); renderHead(); } }, icon('bolt', 14), 'Agent'));
   els.folder = h('button', { class: 'folder-chip', onclick: () => (state.workspace ? goto('files') : connectFolder()) });
+  els.run = h('button', { class: 'run-chip', hidden: true, onclick: runButton });
   els.send = h('button', { class: 'send', onclick: send });
   els.hint = h('div', { class: 'composer-hint' });
   els.sideBody = h('div', { class: 'panel-body' });
@@ -454,7 +509,7 @@ export function mount(container) {
       els.messages,
       h('div', { class: 'chat-bottom' }, h('div', { class: 'chat-bottom-inner' },
         els.status,
-        h('div', { class: 'composer' }, els.input, h('div', { class: 'composer-bar' }, els.mode, els.folder, h('span', { class: 'grow' }), els.send)),
+        h('div', { class: 'composer' }, els.input, h('div', { class: 'composer-bar' }, els.mode, els.folder, els.run, h('span', { class: 'grow' }), els.send)),
         els.hint))),
     els.side);
   container.append(els.root);
@@ -477,6 +532,10 @@ export function mount(container) {
   });
 
   listen('chat:event', onEvent);
+  // The run button follows the project: "Run the project" or, while it is up, "Stop the project".
+  const runChanged = (s) => { const was = projectUp(); projectRun = { state: s.state, root: s.root }; if (was !== projectUp()) renderComposer(); };
+  listen('run:event', runChanged);
+  call('run.status').then(runChanged).catch(() => {});
   on('edited', () => { if (tree) tree.mark(); });
   // A file the agent has just created shows up in the tree while it is still working.
   on('agent-edit', debounce(() => { if (tree) tree.refresh(); }, 400));

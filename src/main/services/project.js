@@ -33,7 +33,7 @@ const MARKERS = [
   ['pubspec.yaml', 'Flutter'], ['Gemfile', 'Bundler'], ['wp-config.php', 'WordPress'], ['manage.py', 'Django'], ['artisan', 'Laravel'],
 ];
 
-const COMMANDS = ['node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'python', 'py', 'pip', 'git', 'php', 'composer', 'java', 'mvn', 'gradle', 'dotnet', 'go', 'cargo', 'ruby', 'gcc', 'flutter'];
+const COMMANDS = ['node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'python', 'py', 'pip', 'git', 'php', 'composer', 'java', 'mvn', 'gradle', 'dotnet', 'go', 'cargo', 'ruby', 'gcc', 'flutter', 'docker'];
 
 const extOf = (rel) => { const name = rel.split('/').pop(); return name.includes('.') ? name.split('.').pop().toLowerCase() : ''; };
 const languageOf = (rel) => FILE_KINDS[extOf(String(rel))] || '';

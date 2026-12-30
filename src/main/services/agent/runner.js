@@ -27,22 +27,59 @@ const TOOL_LABELS = {
 
 const titleFrom = (text) => String(text).trim().split('\n')[0].replace(/\s+/g, ' ').slice(0, 60) || 'New chat';
 
-const THING = '(?:it|this|that|(?:the |my |this )?(?:app|application|site|website|web site|project|page|server|code|program|preview))';
-const START = new RegExp(`^(?:please |pls |now |ok |okay |and |then |can you |could you )*(?:(?:run|start|launch|preview)(?: ${THING})?|(?:open|test|serve|show|try)(?: me)? ${THING})(?: locally| now| please| again| to test(?: it)?| and test(?: it)?| in (?:the |my )?(?:browser|app|preview)| on (?:my |this )?(?:pc|computer|machine))*$`);
-const STOP = new RegExp(`^(?:please |pls |now |ok |okay )*(?:stop|close|kill|end|shut down)(?: running)? ${THING}(?: now| please)*$`);
+// What people call the thing they built. "the pos system", "my whole website", "this admin portal"...
+const NOUN = 'app|apps|application|site|website|web site|web app|webapp|project|page|pages|server|servers|code|program|preview|system|software|pos|portal|dashboard|panel|frontend|front end|backend|back end|api|store|shop|platform|tool|game|bot|service|thing|#name#';
+const NAMED = `(?:the |my |this |our |that )?(?:(?:whole|entire|full|complete|local|dev|web|new|updated|latest|current|pos|admin|owner|main|real|actual) ){0,3}(?:${NOUN})(?: (?:${NOUN}))?`;
+// After "run": also "it", "this", "everything". After "open" or "test" only a named thing or "it",
+// so that "test this" or "open that" still go to the model.
+const THING = `(?:it|this|that|them|everything|all of it|both|${NAMED})`;
+const THING_NAMED = `(?:it|${NAMED})`;
+const LEAD = '(?:please |pls |now |ok |okay |k |yes |yeah |yep |sure |alright |so |and |then |just |go ahead and |can you |could you |will you |i want you to |i want to |i need you to |lets |let\'s |let us |time to )*';
+const AFTER = '(?: locally| now| please| pls| again| up| for me| to test(?: it)?| and test(?: it)?| to check(?: it)?| to see(?: it)?| so i can (?:see|test|check|try)(?: it)?| and show me| in (?:the |my )?(?:browser|app|preview)| on (?:my |this )?(?:pc|computer|machine|laptop)| on localhost)*';
+const built = new Map(); // project name -> its patterns, so they are compiled once
+const patterns = (name) => {
+  if (!built.has(name)) { if (built.size > 20) built.clear(); built.set(name, compile(name)); }
+  return built.get(name);
+};
+const compile = (name) => {
+  const fill = (s) => s.replace(/#name#/g, name || 'project');
+  const thing = fill(THING);
+  return {
+    start: new RegExp(`^${LEAD}(?:(?:run|start|launch|preview|execute|boot|boot up|start up|fire up|spin up|bring up)(?: up)?(?: ${thing})?|(?:open|test|serve|try) ${fill(THING_NAMED)})${AFTER}$`),
+    stop: new RegExp(`^${LEAD}(?:stop|close|kill|end|shut down|turn off)(?: running)? ${thing}(?: now| please)*$`),
+  };
+};
+const plain = (text) => String(text || '').trim().toLowerCase().replace(/[.!?]+$/, '').replace(/[,;"'`]/g, ' ').replace(/\s+/g, ' ').trim();
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
  * A short message that only asks to run (or stop) the project is done by the
- * app itself, with no model involved: "run", "run it", "start the app",
- * "test it locally", "stop the server". Anything longer goes to the model.
+ * app itself, with no model involved: "run", "ok run the system", "start my
+ * website", "test it locally", "stop the server". `name` is the project
+ * folder's name, so "run deen-leather-pos" works too. Anything else goes to
+ * the model.
  * @returns {'start'|'stop'|''}
  */
-function intent(text) {
-  const t = String(text || '').trim().toLowerCase().replace(/[.!?]+$/, '').replace(/[,;]/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!t || t.length > 70) return '';
-  if (START.test(t)) return 'start';
-  if (STOP.test(t)) return 'stop';
+function intent(text, name = '') {
+  const t = plain(text);
+  if (!t || t.length > 90) return '';
+  // The folder name as typed, or with spaces where it has dashes.
+  const folder = plain(name);
+  const names = folder ? [...new Set([folder, folder.replace(/[-_.]+/g, ' ')])].map(escapeRe).join('|') : '';
+  const p = patterns(names);
+  if (p.start.test(t)) return 'start';
+  if (p.stop.test(t)) return 'stop';
   return '';
+}
+
+/**
+ * True when a longer request ends by asking to run the project: "fix the
+ * header, then run the system". The agent is expected to do that itself; if
+ * it does not, the app runs the project once the agent is done.
+ */
+function endsWithRun(text, name = '') {
+  const parts = String(text || '').split(/[.;,!\n]|\band then\b|\bthen\b|\bafter that\b|\band\b/i).map((s) => s.trim()).filter(Boolean);
+  return parts.length > 1 && intent(parts[parts.length - 1], name) === 'start';
 }
 
 const tail = (log, lines = 25, chars = 2500) => String(log || '').split('\n').slice(-lines).join('\n').slice(-chars).trim();
@@ -163,10 +200,50 @@ class ChatRunner {
       else say('Nothing is running right now.');
       return;
     }
-    this.emit(chatId, 'status', { text: 'Starting the project…' });
-    const outcome = await this.runProject(root, run, { ask: false });
-    say(outcome.userText);
-    if (outcome.card) this.pushCard(chat, { ...outcome.card, auto: true, browser: /\bbrowser\b/i.test(text) });
+    await this.startForUser(chat, run, root, text);
+  }
+
+  /** The user asked for the project to be run: start it, say how that went and show the card. */
+  async startForUser(chat, run, root, text) {
+    this.emit(chat.id, 'status', { text: 'Starting the project…' });
+    const browser = /\bbrowser\b/i.test(text);
+    const outcome = await this.runProject(root, run, { ask: false }, chat.id);
+    const message = { id: chats.newId('m'), role: 'assistant', content: outcome.userText, ts: Date.now() };
+    chat.messages.push(message);
+    this.emit(chat.id, 'message', { message });
+    if (outcome.card) this.pushCard(chat, { ...outcome.card, auto: true, browser });
+    if (outcome.card && outcome.card.state === 'starting' && !outcome.card.url) this.tellWhenUp(chat.id, root, browser);
+  }
+
+  /**
+   * A project that is slow to start (a first start on a busy PC can take
+   * minutes): once its address appears, the chat says so. Gives up when the
+   * project ends, another one is started, or after ten minutes.
+   */
+  tellWhenUp(chatId, root, browser) {
+    const preview = this.preview;
+    const started = preview.status().startedAt;
+    const done = () => { clearTimeout(timer); preview.off('update', onUpdate); };
+    const onUpdate = async (s) => {
+      if (s.root !== root || s.startedAt !== started || ['failed', 'stopped', 'idle'].includes(s.state)) return done();
+      if (!s.url) return;
+      done();
+      const page = await probe(s.url);
+      // A turn in progress owns the chat; its own run of the project will report instead.
+      if (this.active.has(chatId)) return;
+      let chat;
+      try { chat = chats.load(chatId); } catch { return; }
+      const said = { id: chats.newId('m'), role: 'assistant', content: `The project is up now at ${s.url}.${page.status ? ` The page answered${page.ok ? '' : ' with an error'} (HTTP ${page.status})${page.title ? `, title "${page.title}"` : ''}.` : ''}`, ts: Date.now() };
+      const card = { id: chats.newId('m'), role: 'preview', url: s.url, command: s.command, kind: s.kind, state: s.state, parts: (s.parts || []).map((p) => p.command), title: page.title, http: page.status, auto: browser, browser, ts: Date.now() };
+      chat.messages.push(said, card);
+      const meta = chats.save(chat);
+      this.emit(chatId, 'message', { message: said });
+      this.emit(chatId, 'message', { message: card });
+      this.emit(chatId, 'meta', { meta });
+    };
+    const timer = setTimeout(done, 10 * 60 * 1000);
+    if (timer.unref) timer.unref();
+    preview.on('update', onUpdate);
   }
 
   /** The card in the chat for a started project: where it runs, and buttons to look at it. */
@@ -193,32 +270,52 @@ class ChatRunner {
     }
     if (choice.missing) return failed(choice.missing);
     if (!typed && choice.kind === 'command' && plan.install) {
-      return failed(`${plan.install.reason} Run "${plan.install.command}" with run_command first, then call run_project again.`,
-        `${plan.install.reason} Open the Preview screen and press **Download them**, or switch to Agent and ask me to install them. Then say "run" again.`);
+      return {
+        ...failed(`${plan.install.reason} Run "${plan.install.command}" with run_command first, then call run_project again.`,
+          `${plan.install.reason} The Preview screen has a button that downloads them (it runs \`${plan.install.command}\` and needs the internet). Then say "run" again.`),
+        card: { state: 'install', command: plan.install.command, kind: 'command', url: '' },
+      };
     }
     if (ask && choice.kind === 'command' && !(await this.approve(chatId, run, 'command', { command: choice.command }))) {
       return { text: 'The user did not allow this command.', userText: 'Not started.', isError: true, summary: `Declined: ${choice.command.slice(0, 80)}` };
     }
 
     const signal = run.controller.signal;
-    const status = await this.preview.startAndWait({ root, kind: choice.kind, command: choice.command, entry: choice.entry, signal });
+    // While it starts, the chat shows the project's latest line, so a slow start does not look stuck.
+    const progress = (s) => {
+      const line = String(s.log || '').split('\n').map((l) => l.trim()).filter(Boolean).pop() || '';
+      if (chatId && s.state === 'starting') this.emit(chatId, 'status', { text: `Starting the project… ${line.slice(0, 90)}` });
+    };
+    this.preview.on('update', progress);
+    const status = await this.preview.startAndWait({ root, kind: choice.kind, command: choice.command, entry: choice.entry, companions: choice.companions, waitMs: choice.waitMs, signal })
+      .finally(() => this.preview.off('update', progress));
     const output = tail(status.log);
     const printed = output && choice.kind === 'command' ? `\n\nOutput:\n${output}` : '';
     const shown = output && choice.kind === 'command' ? `\n\n\`\`\`\n${tail(status.log, 12, 1200)}\n\`\`\`` : '';
-    const card = { url: status.url, command: status.command, kind: status.kind, state: status.state };
+    const parts = status.parts || [];
+    const card = { url: status.url, command: status.command, kind: status.kind, state: status.state, parts: parts.map((p) => p.command) };
+    // The page's API (or other part) is started next to it; say so, and say if it has already died.
+    const broken = parts.filter((p) => p.state === 'failed');
+    const beside = !parts.length ? '' : broken.length
+      ? ` "${broken.map((p) => p.command).join('", "')}" was started next to it but stopped with an error, so parts of the page may not work; see the output.`
+      : ` "${parts.map((p) => p.command).join('", "')}" is running next to it.`;
 
     if (status.state === 'failed') {
       return failed(`The project stopped with an error (exit code ${status.exitCode}).${printed}`,
         `The project stopped with an error.${shown}\n\nIn Agent mode, ask me to fix it and I will read the error and try again.`);
     }
     if (status.state === 'stopped') {
-      return failed(`The command finished (exit code ${status.exitCode}) without leaving anything running.${printed}`,
-        `The command finished without leaving anything running.${shown}`);
+      // A script or console program: it ran, printed what it prints, and ended. That is a result, not a failure.
+      return {
+        text: `"${status.command}" ran and finished (exit code ${status.exitCode}); nothing is left running.${printed || '\n\nIt printed nothing.'}`,
+        userText: `\`${status.command}\` ran and finished.${shown || ' It printed nothing.'}`,
+        summary: `Ran: ${status.command.slice(0, 80)}`,
+      };
     }
     if (!status.url) {
       return {
-        text: `Started "${status.command}". It has not printed an address yet, so it may still be starting, or it is not a web app.${printed}`,
-        userText: `Started \`${status.command}\`. It has not printed an address yet. Its output is on the Preview screen.${shown}`,
+        text: `Started "${status.command}". It is running but has not printed a web address, so it may still be starting, or it is a desktop or console program.${printed}`,
+        userText: `Started \`${status.command}\`. It is running, but has not given a web address yet. If it is a website it may still be starting: the page opens on the Preview screen when it is ready, and I will say so here. If it is a desktop or console program, what it prints is on the Preview screen.${shown}`,
         summary: `Started: ${status.command.slice(0, 80)}`,
         card,
       };
@@ -228,9 +325,9 @@ class ChatRunner {
       ? `The page answered${page.ok ? '' : ' with an error'} (HTTP ${page.status})${page.title ? `, title "${page.title}"` : ''}.`
       : 'The address did not answer yet; it may still be starting.';
     return {
-      text: `The project is running at ${status.url}. ${answered} The user can see it on the Preview screen.${printed}`,
-      userText: `The project is running at ${status.url}. ${answered}`,
-      isError: Boolean(page.status) && !page.ok,
+      text: `The project is running at ${status.url}. ${answered}${beside} The user can see it on the Preview screen.${printed}`,
+      userText: `The project is running at ${status.url}. ${answered}${beside}`,
+      isError: (Boolean(page.status) && !page.ok) || broken.length > 0,
       summary: `Running at ${status.url}`,
       card: { ...card, title: page.title, http: page.status },
     };
@@ -335,7 +432,7 @@ class ChatRunner {
       onFileChanged: (rel) => this.emit(chatId, 'file-changed', { path: rel }),
       approveCommand: (command) => this.approve(chatId, run, 'command', { command }),
       approveEdit: settings.agent.approveEdits === 'ask' ? (info) => this.approve(chatId, run, 'edit', info) : null,
-      runProject: this.preview ? (args) => this.runProject(chat.workspace, run, { command: args.command }, chatId) : null,
+      runProject: this.preview ? (args) => { run.ranProject = true; return this.runProject(chat.workspace, run, { command: args.command }, chatId); } : null,
     };
 
     const maxSteps = agentMode ? Math.max(1, Number(settings.agent.maxSteps) || 25) : 1;
@@ -418,7 +515,15 @@ class ChatRunner {
       if (!content && !calls.length && !assistant.notice) assistant.notice = 'The model returned an empty answer. Try again, or pick a different model.';
       this.emit(chatId, 'message:update', { message: assistant });
 
-      if (!calls.length) return;
+      if (!calls.length) {
+        // "…then run it": a model that finished without starting the project
+        // (small ones often say they cannot) still leaves the user with it running.
+        const asked = [...chat.messages].reverse().find((m) => m.role === 'user');
+        if (agentMode && this.preview && !run.ranProject && !signal.aborted && asked && endsWithRun(asked.content, path.basename(chat.workspace))) {
+          await this.startForUser(chat, run, chat.workspace, asked.content);
+        }
+        return;
+      }
 
       const pushResult = (call, outcome) => {
         const message = { id: chats.newId('m'), role: 'tool', toolCallId: call.id, name: call.name, content: outcome.text, summary: outcome.summary, ts: Date.now() };
@@ -583,4 +688,4 @@ class ChatRunner {
   }
 }
 
-module.exports = { ChatRunner, friendly, intent };
+module.exports = { ChatRunner, friendly, intent, endsWithRun };

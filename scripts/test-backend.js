@@ -22,7 +22,7 @@ const { execute } = require('../src/main/services/agent/tools');
 const checkpoints = require('../src/main/services/checkpoints');
 const chats = require('../src/main/services/chats');
 const ws = require('../src/main/services/workspace');
-const { ChatRunner, intent } = require('../src/main/services/agent/runner');
+const { ChatRunner, intent, endsWithRun } = require('../src/main/services/agent/runner');
 const { QuickEdit } = require('../src/main/services/agent/quickEdit');
 const project = require('../src/main/services/project');
 const { ProjectRunner } = require('../src/main/services/preview');
@@ -754,7 +754,178 @@ async function runTurn(runner, events, payload) {
     const other = makeProject();
     fs.writeFileSync(path.join(other, 'package.json'), JSON.stringify({ scripts: { dev: 'node server.js' }, dependencies: { 'left-pad': '1.0.0' } }));
     const blocked = await runner.runProject(other, { controller: new AbortController(), approvals: new Map(), always: {} }, { ask: false });
-    assert.ok(blocked.isError && /npm install/.test(blocked.text) && /not downloaded/.test(blocked.userText) && !blocked.card, blocked.text);
+    assert.ok(blocked.isError && /npm install/.test(blocked.text) && /not downloaded/.test(blocked.userText), blocked.text);
+    assert.deepStrictEqual([blocked.card.state, blocked.card.command], ['install', 'npm install'], 'the chat shows the one step that is missing');
+    assert.notStrictEqual(runner.preview.status().state, 'running');
+    runner.preview = null;
+  });
+
+  await test('run: everyday ways of saying it, with the project\'s own name', () => {
+    const name = 'deen-leather-pos';
+    for (const text of ['ok run the system', 'run the system', 'Run the POS', 'run deen-leather-pos', 'run deen leather pos', 'run the software', 'ok now run the whole system locally', 'can you run the pos system', 'lets run it', 'run everything', 'launch my website', 'start up the dev server', 'run the admin portal', 'please run the project so i can see it', 'Yes, run it!']) assert.strictEqual(intent(text, name), 'start', text);
+    for (const text of ['ok stop the system', 'turn off the server', 'kill it']) assert.strictEqual(intent(text, name), 'stop', text);
+    for (const text of ['run the tests', 'run the migration', 'run the build', 'test this function', 'open the file', 'start working on the header', 'run eslint', 'how do i run the system', 'run the system and fix the errors', 'start a new feature', 'show me the code']) assert.strictEqual(intent(text, name), '', text);
+    assert.strictEqual(intent('run some-other-thing', name), '', 'only this project\'s name counts');
+    for (const [text, want] of [['fix the header, then run the system', true], ['add the slider and run it', true], ['Add the expenses page. Run the app', true], ['run the tests and fix them', false], ['fix the header', false], ['run it', false]]) assert.strictEqual(endsWithRun(text, name), want, text);
+  });
+
+  await test('run: a page and the API it talks to are started together and stopped together', async () => {
+    const root = makeProject();
+    const serve = (reply, extra) => `const s = require('http').createServer((q, r) => r.end(${JSON.stringify(reply)})); s.listen(0, '127.0.0.1', () => { ${extra} });`;
+    fs.writeFileSync(path.join(root, 'page.js'), serve('<title>Till</title>', 'console.log("  Local:   http://localhost:" + s.address().port + "/")'));
+    fs.writeFileSync(path.join(root, 'api.js'), serve('api ok', 'require("fs").writeFileSync("api.port", String(s.address().port)); console.log("Ready on http://127.0.0.1:" + s.address().port)'));
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { dev: 'node page.js', 'dev:api': 'node api.js', build: 'echo build', test: 'echo test' } }));
+    const runs = new ProjectRunner();
+    const plan = await runs.suggest(root);
+    const [both, only] = plan.options;
+    assert.deepStrictEqual([both.command, both.companions, only.command, only.companions], ['npm run dev', ['npm run dev:api'], 'npm run dev', undefined], JSON.stringify(plan.options));
+    assert.ok(/dev \+ dev:api/.test(both.label) && /only the page/.test(only.label), `${both.label} | ${only.label}`);
+    assert.strictEqual(plan.install, null);
+
+    // A script that already starts everything is left alone.
+    const solo = makeProject();
+    fs.writeFileSync(path.join(solo, 'package.json'), JSON.stringify({ scripts: { dev: 'concurrently "vite" "npm run dev:api"', 'dev:api': 'wrangler dev' } }));
+    assert.strictEqual((await runs.suggest(solo)).options[0].companions, undefined);
+
+    // The app one folder down, and a plain Node server file.
+    const nested = makeProject();
+    fs.mkdirSync(path.join(nested, 'frontend'));
+    fs.writeFileSync(path.join(nested, 'frontend', 'package.json'), JSON.stringify({ scripts: { dev: 'vite' }, devDependencies: { vite: '5' } }));
+    const deep = await runs.suggest(nested);
+    assert.strictEqual(deep.options[0].command, 'cd frontend; npm run dev');
+    assert.strictEqual(deep.install.command, 'cd frontend; npm install');
+    const plainNode = makeProject();
+    fs.writeFileSync(path.join(plainNode, 'package.json'), JSON.stringify({ name: 'x', main: 'server.js' }));
+    fs.writeFileSync(path.join(plainNode, 'server.js'), '');
+    assert.strictEqual((await runs.suggest(plainNode)).options[0].command, 'node server.js');
+
+    if (both.missing) return; // no Node.js on this machine: nothing more can be started
+    runner.preview = runs;
+    try {
+    const outcome = await runner.runProject(root, { controller: new AbortController(), approvals: new Map(), always: {} }, { ask: false });
+    assert.ok(!outcome.isError && /"npm run dev:api" is running next to it/.test(outcome.userText) && /title "Till"/.test(outcome.userText), outcome.text);
+    assert.deepStrictEqual(outcome.card.parts, ['npm run dev:api']);
+    let status = runs.status();
+    assert.ok(/^http:\/\/localhost:\d+\/$/.test(status.url), `the page's address is used, not the API's: ${status.url}`);
+    for (let i = 0; i < 200 && !fs.existsSync(path.join(root, 'api.port')); i++) await new Promise((r) => setTimeout(r, 50));
+    const api = `http://127.0.0.1:${fs.readFileSync(path.join(root, 'api.port'), 'utf8')}/`;
+    assert.strictEqual(await (await fetch(api)).text(), 'api ok');
+    assert.notStrictEqual(status.url.replace('localhost', '127.0.0.1'), api);
+    await runs.stop();
+    for (let i = 0; i < 100; i++) { try { await fetch(api); await new Promise((r) => setTimeout(r, 100)); } catch { break; } }
+    await assert.rejects(fetch(api), 'the API is stopped with the page');
+    await assert.rejects(fetch(status.url.replace('localhost', '127.0.0.1')));
+
+    // The API dies at once: the page still runs, and that is said.
+    fs.writeFileSync(path.join(root, 'api.js'), 'console.error("D1 database is not set up"); process.exit(3);');
+    const half = await runner.runProject(root, { controller: new AbortController(), approvals: new Map(), always: {} }, { ask: false });
+    for (let i = 0; i < 200 && runs.status().parts[0].state !== 'failed'; i++) await new Promise((r) => setTimeout(r, 50));
+    status = runs.status();
+    assert.strictEqual(status.state, 'running');
+    assert.strictEqual(status.parts[0].state, 'failed');
+    assert.ok(/\[dev:api\].*D1 database is not set up/.test(status.log), status.log);
+    assert.ok(half.card && half.card.url, half.text);
+    } finally {
+      await runs.stop(); // also when a check above fails, so nothing is left running
+      runner.preview = null;
+    }
+  });
+
+  await test('run: projects in any common language are recognised', async () => {
+    const runs = new ProjectRunner();
+    const first = async (files) => {
+      const root = fs.mkdtempSync(path.join(tmp, 'lang-'));
+      for (const [rel, text] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+        fs.writeFileSync(path.join(root, rel), text);
+      }
+      const plan = await runs.suggest(root);
+      return plan.options.map((o) => (o.kind === 'static' ? `html:${o.entry}` : o.command + (o.companions ? ` + ${o.companions.join(' + ')}` : '')));
+    };
+    const py = project.installedCommands().includes('python') ? 'python' : 'py';
+    const cases = [
+      ['Django', { 'manage.py': '' }, `${py} manage.py runserver`],
+      ['Flask with its own run()', { 'app.py': 'from flask import Flask\napp = Flask(__name__)\napp.run(port=5000)\n' }, `${py} app.py`],
+      ['Flask without run()', { 'app.py': 'from flask import Flask\napp = Flask(__name__)\n' }, `${py} -m flask --app app run --port {port}`],
+      ['FastAPI', { 'main.py': 'from fastapi import FastAPI\napi = FastAPI()\n' }, `${py} -m uvicorn main:api --reload --port {port}`],
+      ['Streamlit', { 'dash.py': 'import streamlit as st\nst.title("x")\n' }, `${py} -m streamlit run dash.py --server.headless true --server.port {port}`],
+      ['Python script', { 'main.py': 'print("hi")\n' }, `${py} main.py`],
+      ['Laravel', { artisan: '', 'public/index.php': '<?php' }, 'php artisan serve'],
+      ['PHP', { 'index.php': '<?php' }, 'php -S 127.0.0.1:{port}'],
+      ['Rails', { Gemfile: 'source "https://rubygems.org"\ngem "rails", "~> 7"\n' }, 'bundle exec rails server'],
+      ['.NET', { 'Shop.csproj': '<Project />' }, 'dotnet run'],
+      ['.NET solution', { 'Shop.sln': '', 'src/Shop.Web/Shop.Web.csproj': '<Project />' }, 'dotnet run --project "src/Shop.Web/Shop.Web.csproj"'],
+      ['Go', { 'go.mod': 'module shop', 'main.go': 'package main' }, 'go run .'],
+      ['Go in cmd/', { 'go.mod': 'module shop', 'cmd/server/main.go': 'package main' }, 'go run ./cmd/server'],
+      ['Rust', { 'Cargo.toml': '[package]\nname = "shop"' }, 'cargo run'],
+      ['Spring Boot (Maven wrapper)', { 'pom.xml': '<artifactId>spring-boot-starter-web</artifactId>', 'mvnw.cmd': '' }, '.\\mvnw.cmd spring-boot:run'],
+      ['Gradle', { 'build.gradle': 'plugins { id "application" }', 'gradlew.bat': '' }, '.\\gradlew.bat run'],
+      ['Deno', { 'deno.json': '{"tasks":{"dev":"deno run -A main.ts"}}' }, 'deno task dev'],
+      ['Flutter', { 'pubspec.yaml': 'name: shop\nflutter:\n  uses-material-design: true\n' }, 'flutter run -d web-server --web-port {port}'],
+      ['Docker Compose', { 'compose.yaml': 'services: {}' }, 'docker compose up'],
+      ['its own start file', { 'start.bat': '@echo off', 'main.py': 'print(1)' }, '.\\start.bat'],
+      ['pnpm', { 'package.json': '{"scripts":{"dev":"vite"}}', 'pnpm-lock.yaml': '' }, project.installedCommands().includes('pnpm') ? 'pnpm run dev' : 'npm run dev'],
+      ['Node server file', { 'server.js': 'require("http").createServer().listen(3000)' }, 'node server.js'],
+      ['page and Django side by side', { 'manage.py': '', 'frontend/package.json': '{"scripts":{"dev":"vite"}}' }, `cd frontend; npm run dev + ${py} manage.py runserver`],
+      ['page and API in two folders', { 'client/package.json': '{"scripts":{"start":"react-scripts start"}}', 'server/package.json': '{"scripts":{"dev":"nodemon index.js"}}' }, 'cd client; npm start + cd server; npm run dev'],
+      ['plain HTML', { 'index.html': '<h1>x</h1>' }, 'html:index.html'],
+    ];
+    for (const [name, files, want] of cases) assert.strictEqual((await first(files))[0], want, name);
+    // A page next to a script: the page is shown, the script is still offered.
+    assert.deepStrictEqual(await first({ 'index.html': '<h1>x</h1>', 'main.py': 'print(1)' }), ['html:index.html', `${py} main.py`]);
+    assert.deepStrictEqual(await first({ 'notes.txt': 'nothing to run' }), []);
+
+    // Servers that only name their port.
+    const found = (line) => { const run = { url: '', state: 'starting' }; runs.findUrl(run, line); return run.url; };
+    assert.strictEqual(found('Tomcat started on port 8080 (http) with context path \'/\''), 'http://localhost:8080/');
+    assert.strictEqual(found('Listening on :3000'), 'http://localhost:3000/');
+    assert.strictEqual(found('Now listening on: http://localhost:5123'), 'http://localhost:5123');
+    assert.strictEqual(found('database system is ready, listening on port 5432'), '');
+    assert.strictEqual(found('Compiling started at 10:30:45'), '');
+  });
+
+  await test('run: a script that runs and ends is a result, not a failure', async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'script-'));
+    fs.writeFileSync(path.join(root, 'main.js'), 'console.log("Total: " + (19 + 23));\n');
+    runner.preview = new ProjectRunner();
+    const chat = chats.create({});
+    events.list = [];
+    const done = new Promise((resolve) => { events.onDone = resolve; });
+    await runner.quick({ chatId: chat.id, text: 'Run the project', action: 'start', workspace: root });
+    await done;
+    const saved = chats.load(chat.id);
+    assert.deepStrictEqual(saved.messages.map((m) => m.role), ['user', 'assistant'], 'nothing is left running, so there is no card');
+    assert.ok(/`node main\.js` ran and finished/.test(saved.messages[1].content) && /Total: 42/.test(saved.messages[1].content), saved.messages[1].content);
+    assert.strictEqual(runner.preview.status().state, 'stopped');
+    runner.preview = null;
+  });
+
+  await test('run: when the model says it cannot run code, the app runs the project anyway', async () => {
+    const root = makeProject();
+    fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><title>Shop front</title><h1>Hi</h1>');
+    runner.preview = new ProjectRunner();
+    const fake = await fakeServer([
+      { toolCalls: [{ name: 'edit_file', args: { path: 'src/app.js', old_text: '"hello"', new_text: '"hi"' } }] },
+      { text: 'I changed the greeting. I\'m sorry, but as an AI language model, I am not able to run or execute code.' },
+      { text: 'All good.' },
+    ]);
+    store.saveProvider({ id: 'fakerefuse', name: 'Fake', baseUrl: fake.url, needsKey: false, models: ['m'] });
+    const chat = chats.create({});
+    events.list = [];
+    const payload = { chatId: chat.id, mode: 'agent', modelRef: { providerId: 'fakerefuse', model: 'm' }, workspace: root };
+    await runTurn(runner, events, { ...payload, text: 'Change the greeting, then run the system' });
+    let saved = chats.load(chat.id);
+    assert.deepStrictEqual(saved.messages.map((m) => m.role), ['user', 'assistant', 'tool', 'assistant', 'assistant', 'preview', 'changes'], JSON.stringify(saved.messages.map((m) => m.content || m.role)));
+    assert.ok(/^The project is running at http:\/\/127\.0\.0\.1:\d+\//.test(saved.messages[4].content), saved.messages[4].content);
+    assert.ok(saved.messages[5].auto && saved.messages[5].http === 200);
+    assert.strictEqual(runner.preview.status().state, 'running');
+    await runner.preview.stop();
+
+    // A request that does not ask for it starts nothing.
+    await runTurn(runner, events, { ...payload, text: 'Is it fine now?' });
+    fake.server.close();
+    saved = chats.load(chat.id);
+    assert.strictEqual(saved.messages[saved.messages.length - 1].content, 'All good.');
     assert.notStrictEqual(runner.preview.status().state, 'running');
     runner.preview = null;
   });

@@ -46,7 +46,7 @@ async function start(input) {
   if (choice.missing) { toast(choice.missing, 'error'); return; }
   frameUrl = '';
   try {
-    status = await call('run.start', { dir: state.workspace, kind: choice.kind, command: choice.command, entry: choice.entry });
+    status = await call('run.start', { dir: state.workspace, kind: choice.kind, command: choice.command, entry: choice.entry, companions: choice.companions });
     if (choice.kind === 'command') showLog = true;
   } catch (err) { toastError(err); }
   paint();
@@ -89,7 +89,7 @@ async function navigate() {
 function paintBar() {
   const running = active();
   clear(els.what);
-  for (const [i, o] of ((suggestion && suggestion.options) || []).entries()) els.what.append(h('option', { value: String(i) }, o.kind === 'command' ? `${o.label}: ${o.command.replace('{port}', '…')}` : `${o.label} (${o.entry})`));
+  for (const [i, o] of ((suggestion && suggestion.options) || []).entries()) els.what.append(h('option', { value: String(i) }, o.kind !== 'command' ? `${o.label} (${o.entry})` : o.companions ? o.label : `${o.label}: ${o.command.replace('{port}', '…')}`));
   els.what.append(h('option', { value: CUSTOM }, 'Another command…'));
   els.what.value = String(picked);
   els.what.disabled = running || !state.workspace;
@@ -127,7 +127,7 @@ function stage() {
   els.frame = null;
 
   if (mineNow && status.state === 'starting') {
-    return emptyState('play', 'Starting…', 'Waiting for the project to say where it is running. If it never does, type its address (for example localhost:3000) in the box above and press Enter.',
+    return emptyState('play', 'Starting…', 'Waiting for the project to say where it is running. A first start can take a minute or two on a busy PC; the output below shows what it is doing. If it never gives an address, type it (for example localhost:3000) in the box above and press Enter.',
       h('span', { class: 'spinner' }));
   }
   if (mineNow && status.command && status.command === installCommand && status.state === 'stopped' && status.exitCode === 0 && !(suggestion.install)) {
@@ -172,6 +172,8 @@ function paint() {
 async function onStatus(next) {
   const before = status;
   status = next;
+  // Started again from the chat or by the agent: its address may be a new one, so the old page is dropped.
+  if (next.startedAt !== before.startedAt) frameUrl = '';
   // "npm install" finished: the project can be started now.
   if (mine() && before.state !== next.state && next.state === 'stopped' && next.command === installCommand && next.exitCode === 0) {
     await refreshSuggestion();
@@ -228,6 +230,11 @@ export async function show(detail) {
     if (base) { frameUrl = `${base}/${encodeURI(detail.entry)}`; paint(); }
     else await start({ kind: 'static', entry: detail.entry });
     return;
+  }
+  // "Run the project" pressed in the chat while Maqi was busy: start it here, unless a step is missing first.
+  if (detail && detail.run && state.workspace && !active()) {
+    const o = option();
+    if (o && !(suggestion.install && o.kind === 'command')) { await start(); return; }
   }
   paint();
   if (stale) reload();

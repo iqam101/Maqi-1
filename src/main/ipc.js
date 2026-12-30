@@ -183,7 +183,7 @@ function register({ getWindow, downloads, runtime, runner, quick, preview, updat
     'chats.rename': (id, title) => chats.rename(id, title),
     'chat.send': (payload) => runner.send({ ...payload, workspace: payload.workspace ? root(payload.workspace) : '' }),
     // "run" or "stop it" typed in the chat: done by the app itself, without a model.
-    'chat.intent': (text) => intent(text),
+    'chat.intent': (text, dir) => intent(text, dir ? path.basename(String(dir)) : ''),
     'chat.run': (payload) => runner.quick({ chatId: payload.chatId, text: payload.text, action: payload.action === 'stop' ? 'stop' : 'start', workspace: root(payload.workspace) }),
     'chat.stop': (id) => runner.stop(id),
     'chat.approval': (chatId, requestId, decision) => runner.answerApproval(chatId, requestId, decision),
@@ -226,7 +226,7 @@ function register({ getWindow, downloads, runtime, runner, quick, preview, updat
 
     // ---- run the project on this PC and look at it ------------------------------
     'run.suggest': (dir) => preview.suggest(root(dir)),
-    'run.start': (input) => preview.start({ root: root(input.dir), kind: input.kind === 'static' ? 'static' : 'command', command: input.command, entry: input.entry }),
+    'run.start': (input) => preview.start({ root: root(input.dir), kind: input.kind === 'static' ? 'static' : 'command', command: input.command, entry: input.entry, companions: input.companions }),
     'run.stop': async () => { await preview.stop(); return preview.status(); },
     'run.status': () => preview.status(),
     'run.setUrl': (url) => preview.setUrl(url),
